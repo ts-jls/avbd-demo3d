@@ -125,12 +125,15 @@ function fitShadowFrustum(bodies, force) {
       continue; // ignore bodies that fell out of the world
     }
     any = true;
-    if (p[0] < minX) minX = p[0];
-    if (p[0] > maxX) maxX = p[0];
-    if (p[1] < minY) minY = p[1];
-    if (p[1] > maxY) maxY = p[1];
-    if (p[2] < minZ) minZ = p[2];
-    if (p[2] > maxZ) maxZ = p[2];
+    // Pad by the body's own bounding radius so large bodies are not clipped.
+    const s = body.size;
+    const r = s ? Math.sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]) * 0.5 : 0.5;
+    if (p[0] - r < minX) minX = p[0] - r;
+    if (p[0] + r > maxX) maxX = p[0] + r;
+    if (p[1] - r < minY) minY = p[1] - r;
+    if (p[1] + r > maxY) maxY = p[1] + r;
+    if (p[2] - r < minZ) minZ = p[2] - r;
+    if (p[2] + r > maxZ) maxZ = p[2] + r;
   }
   if (!any) {
     return;
@@ -756,6 +759,10 @@ function handleMeshImportReply(message) {
     bindIdx,
     bindData,
     particleScratch: new Float32Array(message.particleIds.length * 7),
+    // The reply travels on the reliable queue and can arrive before the
+    // snapshot that first contains the new particles.
+    seen: false,
+    unseenSnapshots: 0,
   });
   hud.status.textContent = `Imported ${message.name}: ${message.particleIds.length} particles`;
 }
@@ -782,9 +789,15 @@ function updateMeshSkins() {
       pp[o + 6] = body.rotation[3];
     }
     if (missing) {
+      // Not in a snapshot yet: wait for it rather than deleting a skin that
+      // was only just created. Give up if the particles never show up.
+      if (!skin.seen && (skin.unseenSnapshots += 1) < 240) {
+        continue;
+      }
       removeMeshSkin(name);
       continue;
     }
+    skin.seen = true;
 
     const positions = skin.geometry.attributes.position;
     const skinPositions = positions.array;
@@ -1098,7 +1111,7 @@ function applySnapshot(snapshot, snapshotBytes = 0) {
     shadowFitCountdown = 0;
     fitShadowFrustum(bodies, true);
   } else if ((shadowFitCountdown -= 1) <= 0) {
-    shadowFitCountdown = 30;
+    shadowFitCountdown = 6;
     fitShadowFrustum(bodies, false);
   }
   renderer.shadowMap.needsUpdate = true;
@@ -1201,8 +1214,13 @@ function setSampleMode(statusText = "Sample scene") {
   nativeConnected = false;
   nativePaused = false;
   latestNativeSnapshot = null;
-  latestNativeKeyframe = null;
-  binaryLayout = null;
+  // The server sends a keyframe only to a new connection or on a layout
+  // change, so the layout must survive while the socket stays open (the
+  // test API can switch to a sample scene without disconnecting).
+  if (!socket || socket.readyState !== WebSocket.OPEN) {
+    latestNativeKeyframe = null;
+    binaryLayout = null;
+  }
   hud.mode.textContent = "Sample";
   hud.status.textContent = statusText;
   updateNativeControls();
@@ -1744,6 +1762,9 @@ function connectWebSocket() {
 
   socket.binaryType = "arraybuffer";
   socket.addEventListener("open", () => {
+    latestNativeSnapshot = null;
+    latestNativeKeyframe = null;
+    binaryLayout = null;
     reconnectAttempts = 0;
     nativeConnected = true;
     hud.mode.textContent = "Native";
@@ -1856,6 +1877,36 @@ function consumeNativeSnapshot() {
   }
 }
 
+// Health summary of an imported-mesh skin for automated checks: a skin whose
+// vertices or normals went non-finite (or all-zero) renders as nothing or as
+// a black blob, which a screenshot brightness test does not reliably catch.
+function summarizeMeshSkin(name, skin) {
+  const positions = skin.geometry.attributes.position.array;
+  const normals = skin.geometry.attributes.normal?.array;
+  let finite = true;
+  for (let i = 0; i < positions.length && finite; i += 1) {
+    finite = Number.isFinite(positions[i]);
+  }
+  let unitNormals = 0;
+  if (normals) {
+    for (let i = 0; i < normals.length; i += 3) {
+      const length = Math.hypot(normals[i], normals[i + 1], normals[i + 2]);
+      if (Math.abs(length - 1) < 1e-3) {
+        unitNormals += 1;
+      }
+    }
+  }
+  return {
+    name,
+    vertexCount: skin.vertexCount,
+    particleCount: skin.particleIds.length,
+    finite,
+    unitNormalRatio: skin.vertexCount > 0 ? unitNormals / skin.vertexCount : 0,
+    center: skin.geometry.boundingSphere?.center.toArray() ?? null,
+    radius: skin.geometry.boundingSphere?.radius ?? 0,
+  };
+}
+
 function viewerState() {
   return {
     mode: hud.mode.textContent,
@@ -1881,6 +1932,7 @@ function viewerState() {
     reconnectAttempts,
     pendingNativeSnapshot: Boolean(latestNativeSnapshot || latestNativeKeyframe),
     lastError,
+    meshSkins: [...meshSkins].map(([name, skin]) => summarizeMeshSkin(name, skin)),
     camera: {
       position: camera.position.toArray(),
       target: controls.target.toArray(),

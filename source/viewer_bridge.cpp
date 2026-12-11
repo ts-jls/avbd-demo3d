@@ -1071,7 +1071,10 @@ bool ViewerBridge::start(uint16_t port)
 void ViewerBridge::stop()
 {
 #if AVBD_ENABLE_VIEWER_BRIDGE && defined(_WIN32)
-    if (!running)
+    // No early return on !running: a failed start (port in use) clears the
+    // flag itself but leaves both threads to be woken and joined here, or
+    // the destructor would terminate on a joinable thread.
+    if (!serverThread.joinable() && !senderThread.joinable())
         return;
     running = false;
     SOCKET listener = asSocket(listenSocket);

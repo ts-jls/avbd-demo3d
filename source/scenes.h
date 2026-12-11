@@ -352,6 +352,22 @@ static void sceneSphereSphereContactProbe(Solver *solver)
     Rigid::makeSphere(solver, sphereRadius, 1.0f, 0.5f, {sphereRadius * 0.45f, 0.0f, centerZ});
 }
 
+// 300 spheres spawned almost on top of each other: every pair overlaps, so
+// the contact graph is complete and graph coloring needs one color per body.
+// Exists to exercise the GPU solver well past 256 colors.
+static void sceneSphereOverlapStress(Solver *solver)
+{
+    solver->clear();
+    new Rigid(solver, {60, 60, 1}, 0.0f, 0.7f, {0, 0, 0});
+
+    const float sphereRadius = 0.5f;
+    for (int i = 0; i < 300; ++i)
+    {
+        float3 offset = {sceneJitter(i * 3 + 0), sceneJitter(i * 3 + 1), sceneJitter(i * 3 + 2)};
+        Rigid::makeSphere(solver, sphereRadius, 1.0f, 0.5f, float3{0.0f, 0.0f, 6.0f} + offset * 0.2f);
+    }
+}
+
 static void sceneSphereCylinderContactProbe(Solver *solver)
 {
     solver->clear();
@@ -1185,6 +1201,7 @@ static void (*scenes[])(Solver *) = {
     sceneBoxBoxContactProbe,
     sceneRotatedBoxBoxContactProbe,
     sceneBoxClusterContactProbe,
+    sceneSphereOverlapStress,
     sceneNewtonsCradle,
     sceneSoftBody,
     sceneSoftBodyFine,
@@ -1234,6 +1251,7 @@ static const char *sceneNames[] = {
     "Box Box Contact Probe",
     "Rotated Box Box Contact Probe",
     "Box Cluster Contact Probe",
+    "Sphere Overlap Stress 300",
     "Newton's Cradle",
     "Soft Body",
     "Soft Body 8x8x8",
@@ -1242,4 +1260,4 @@ static const char *sceneNames[] = {
     "Bridge",
     "Breakable"};
 
-static const int sceneCount = 47;
+static const int sceneCount = 48;

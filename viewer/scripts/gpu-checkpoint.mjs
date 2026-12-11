@@ -44,6 +44,8 @@ if (!skipBuild) {
 run("AVBD GPU solver 5k sphere pour", npmBin, ["run", "benchmark:gpu-avbd-5k"]);
 run("AVBD GPU solver 20k sphere pour", npmBin, ["run", "benchmark:gpu-avbd-20k"]);
 run("AVBD GPU solver soft body", npmBin, ["run", "benchmark:gpu-avbd-softbody"]);
+// 300 mutually overlapping spheres need 300 colors; must stay on the GPU path.
+run("AVBD GPU solver past 256 colors", npmBin, ["run", "benchmark:gpu-avbd-colors"]);
 run("AVBD GPU solver vs CPU reference", npmBin, ["run", "benchmark:gpu-avbd-compare"]);
 
 if (includeBrowserSmoke) {
