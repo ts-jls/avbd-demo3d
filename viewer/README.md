@@ -120,6 +120,34 @@ cd C:\code\avbd-demo3d\viewer
 npm run smoke:bridge
 ```
 
+Validate binary snapshots and bridge backpressure (a stalled client must not
+slow delivery to a healthy one, and gets dropped after a few seconds):
+
+```powershell
+cd C:\code\avbd-demo3d\viewer
+npm run smoke:bridge:backpressure
+```
+
+Binary snapshots use protocol version 2 (documented in
+`source/viewer_bridge.cpp`): a keyframe with the full 64-byte body records is
+sent when the body set or any static field changes, and every other frame is a
+pose frame carrying only position + rotation (28 bytes per body). The bridge
+sends from its own thread with one pending snapshot per client, so a slow
+viewer misses frames instead of stalling the simulation.
+
+Validate the bridge's Origin check, paused streaming and `setDt` validation:
+
+```powershell
+cd C:\code\avbd-demo3d\viewer
+npm run smoke:bridge:hardening
+```
+
+The bridge accepts WebSocket connections only from pages served by this
+machine (`localhost`, `127.0.0.1`, `[::1]`) and from clients that send no
+`Origin` header. Set `AVBD_VIEWER_ALLOW_ORIGIN` to one exact origin (or `*`) to
+serve the viewer from somewhere else. While the simulation is paused, snapshots
+are sent only when a command changes the world or a new client connects.
+
 Validate that the GPU headless launcher starts and emits binary snapshots:
 
 ```powershell

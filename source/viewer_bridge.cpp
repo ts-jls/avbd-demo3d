@@ -25,6 +25,7 @@
 #include <array>
 #include <chrono>
 #include <cctype>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 
@@ -221,56 +222,41 @@ bool sendAll(SOCKET socket, const uint8_t *data, size_t size)
     return true;
 }
 
-bool sendTextFrame(SOCKET socket, const std::string &payload)
+size_t wsHeaderSize(size_t payloadSize)
 {
-    std::vector<uint8_t> frame;
-    frame.reserve(payload.size() + 16);
-    frame.push_back(0x81);
-    if (payload.size() < 126)
-    {
-        frame.push_back((uint8_t)payload.size());
-    }
-    else if (payload.size() <= 0xffff)
-    {
-        frame.push_back(126);
-        frame.push_back((uint8_t)((payload.size() >> 8) & 0xff));
-        frame.push_back((uint8_t)(payload.size() & 0xff));
-    }
-    else
-    {
-        frame.push_back(127);
-        uint64_t size = (uint64_t)payload.size();
-        for (int i = 7; i >= 0; --i)
-            frame.push_back((uint8_t)((size >> (i * 8)) & 0xff));
-    }
-    frame.insert(frame.end(), payload.begin(), payload.end());
-    return sendAll(socket, frame.data(), frame.size());
+    return payloadSize < 126 ? 2 : (payloadSize <= 0xffff ? 4 : 10);
 }
 
-bool sendBinaryFrame(SOCKET socket, const std::vector<uint8_t> &payload)
+// Writes an unmasked single-frame header (FIN set) and returns its size.
+size_t writeWsHeader(uint8_t *out, uint8_t opcode, size_t payloadSize)
 {
-    std::vector<uint8_t> frame;
-    frame.reserve(payload.size() + 16);
-    frame.push_back(0x82);
-    if (payload.size() < 126)
+    out[0] = (uint8_t)(0x80 | opcode);
+    if (payloadSize < 126)
     {
-        frame.push_back((uint8_t)payload.size());
+        out[1] = (uint8_t)payloadSize;
+        return 2;
     }
-    else if (payload.size() <= 0xffff)
+    if (payloadSize <= 0xffff)
     {
-        frame.push_back(126);
-        frame.push_back((uint8_t)((payload.size() >> 8) & 0xff));
-        frame.push_back((uint8_t)(payload.size() & 0xff));
+        out[1] = 126;
+        out[2] = (uint8_t)((payloadSize >> 8) & 0xff);
+        out[3] = (uint8_t)(payloadSize & 0xff);
+        return 4;
     }
-    else
-    {
-        frame.push_back(127);
-        uint64_t size = (uint64_t)payload.size();
-        for (int i = 7; i >= 0; --i)
-            frame.push_back((uint8_t)((size >> (i * 8)) & 0xff));
-    }
-    frame.insert(frame.end(), payload.begin(), payload.end());
-    return sendAll(socket, frame.data(), frame.size());
+    out[1] = 127;
+    uint64_t size = (uint64_t)payloadSize;
+    for (int i = 0; i < 8; ++i)
+        out[2 + i] = (uint8_t)((size >> ((7 - i) * 8)) & 0xff);
+    return 10;
+}
+
+ViewerBridgeFrame makeTextFrame(const std::string &payload)
+{
+    auto frame = std::make_shared<std::vector<uint8_t>>(wsHeaderSize(payload.size()) + payload.size());
+    size_t header = writeWsHeader(frame->data(), 0x1, payload.size());
+    if (!payload.empty())
+        std::memcpy(frame->data() + header, payload.data(), payload.size());
+    return frame;
 }
 
 bool waitReadable(SOCKET socket, int timeoutMs)
@@ -429,6 +415,40 @@ bool receiveTextFrame(SOCKET socket, std::string &payload, bool &closed)
     }
 }
 
+// The bridge listens on loopback only, but any web page open in a local
+// browser can still reach it, and the command channel resets scenes and
+// imports meshes. Browsers always send Origin, so accept only pages served
+// from this machine; non-browser clients (the smoke scripts) send none.
+// AVBD_VIEWER_ALLOW_ORIGIN adds one exact origin, or "*" to disable the check.
+bool originAllowed(const std::string &origin)
+{
+    if (origin.empty())
+        return true;
+    const char *extra = std::getenv("AVBD_VIEWER_ALLOW_ORIGIN");
+    if (extra && (std::strcmp(extra, "*") == 0 || lowerAscii(extra) == lowerAscii(origin)))
+        return true;
+    std::string value = lowerAscii(origin);
+    size_t scheme = value.find("://");
+    if (scheme == std::string::npos)
+        return false;
+    std::string host = value.substr(scheme + 3);
+    size_t slash = host.find('/');
+    if (slash != std::string::npos)
+        host.resize(slash);
+    if (!host.empty() && host[0] == '[')
+    {
+        size_t close = host.find(']');
+        host = close == std::string::npos ? std::string() : host.substr(0, close + 1);
+    }
+    else
+    {
+        size_t colon = host.find(':');
+        if (colon != std::string::npos)
+            host.resize(colon);
+    }
+    return host == "localhost" || host == "127.0.0.1" || host == "[::1]";
+}
+
 bool performHandshake(SOCKET client)
 {
     std::string request;
@@ -436,6 +456,14 @@ bool performHandshake(SOCKET client)
     while (request.find("\r\n\r\n") == std::string::npos && request.size() < 8192)
     {
         int received = recv(client, buffer, sizeof(buffer), 0);
+        if (received == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK)
+        {
+            // Accepted sockets inherit the listener's non-blocking mode, so
+            // the request may simply not have arrived yet.
+            if (!waitReadable(client, 1000))
+                return false;
+            continue;
+        }
         if (received <= 0)
             return false;
         request.append(buffer, buffer + received);
@@ -444,6 +472,12 @@ bool performHandshake(SOCKET client)
     std::string key = headerValue(request, "Sec-WebSocket-Key");
     if (key.empty())
         return false;
+    if (!originAllowed(headerValue(request, "Origin")))
+    {
+        static const char forbidden[] = "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+        sendAll(client, (const uint8_t *)forbidden, sizeof(forbidden) - 1);
+        return false;
+    }
 
     std::string response =
         "HTTP/1.1 101 Switching Protocols\r\n"
@@ -745,12 +779,35 @@ std::string makeStatusJson(const char *metricsText)
     return out.str();
 }
 
+// Appends a float as fixed-point with 5 decimals. std::to_chars is several
+// times faster than an ostream here, and at thousands of bodies with 14
+// floats each this function is the whole cost of serving a JSON client.
+inline void appendFixed5(std::string &out, float value)
+{
+    char buffer[64];
+    std::to_chars_result result = std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::fixed, 5);
+    if (result.ec == std::errc())
+        out.append(buffer, result.ptr);
+    else
+        out.push_back('0');
+}
+
+inline void appendUnsigned(std::string &out, uint64_t value)
+{
+    char buffer[24];
+    std::to_chars_result result = std::to_chars(buffer, buffer + sizeof(buffer), value);
+    out.append(buffer, result.ptr);
+}
+
 std::string makeSnapshotJson(const SimWorld &world, const char *sceneName, uint64_t frame)
 {
-    std::ostringstream out;
-    out << std::fixed << std::setprecision(5);
-    out << "{\"type\":\"snapshot\",\"version\":1,\"frame\":" << frame
-        << ",\"scene\":\"" << jsonEscape(sceneName) << "\",\"bodies\":[";
+    std::string out;
+    out.reserve(256 + world.bodies.size() * 200);
+    out += "{\"type\":\"snapshot\",\"version\":1,\"frame\":";
+    appendUnsigned(out, frame);
+    out += ",\"scene\":\"";
+    out += jsonEscape(sceneName);
+    out += "\",\"bodies\":[";
     bool first = true;
     for (size_t i = 0; i < world.bodies.size(); ++i)
     {
@@ -758,86 +815,199 @@ std::string makeSnapshotJson(const SimWorld &world, const char *sceneName, uint6
         if (!body.active)
             continue;
         if (!first)
-            out << ",";
+            out.push_back(',');
         first = false;
-        out << "{\"id\":" << i
-            << ",\"shape\":\"" << shapeName(body.shape.type) << "\""
-            << ",\"position\":[" << body.positionLin.x << "," << body.positionLin.y << "," << body.positionLin.z << "]"
-            << ",\"rotation\":[" << body.positionAng.x << "," << body.positionAng.y << "," << body.positionAng.z << "," << body.positionAng.w << "]"
-            << ",\"size\":[" << body.shape.size.x << "," << body.shape.size.y << "," << body.shape.size.z << "]"
-            << ",\"radius\":" << body.shape.radius
-            << ",\"halfLength\":" << body.shape.halfLength
-            << ",\"dynamic\":" << (body.mass > 0.0f ? "true" : "false")
-            << ",\"material\":" << materialIdForBody(body)
-            << "}";
+        out += "{\"id\":";
+        appendUnsigned(out, i);
+        out += ",\"shape\":\"";
+        out += shapeName(body.shape.type);
+        out += "\",\"position\":[";
+        appendFixed5(out, body.positionLin.x);
+        out.push_back(',');
+        appendFixed5(out, body.positionLin.y);
+        out.push_back(',');
+        appendFixed5(out, body.positionLin.z);
+        out += "],\"rotation\":[";
+        appendFixed5(out, body.positionAng.x);
+        out.push_back(',');
+        appendFixed5(out, body.positionAng.y);
+        out.push_back(',');
+        appendFixed5(out, body.positionAng.z);
+        out.push_back(',');
+        appendFixed5(out, body.positionAng.w);
+        out += "],\"size\":[";
+        appendFixed5(out, body.shape.size.x);
+        out.push_back(',');
+        appendFixed5(out, body.shape.size.y);
+        out.push_back(',');
+        appendFixed5(out, body.shape.size.z);
+        out += "],\"radius\":";
+        appendFixed5(out, body.shape.radius);
+        out += ",\"halfLength\":";
+        appendFixed5(out, body.shape.halfLength);
+        out += body.mass > 0.0f ? ",\"dynamic\":true" : ",\"dynamic\":false";
+        out += ",\"material\":";
+        int material = materialIdForBody(body);
+        if (material < 0)
+        {
+            out.push_back('-');
+            material = -material;
+        }
+        appendUnsigned(out, (uint64_t)material);
+        out.push_back('}');
     }
-    out << "]}";
-    return out.str();
+    out += "]}";
+    return out;
 }
 
-template <typename T>
-void appendPod(std::vector<uint8_t> &out, const T &value)
-{
-    const uint8_t *bytes = (const uint8_t *)&value;
-    out.insert(out.end(), bytes, bytes + sizeof(T));
-}
+// ---- Binary snapshots (protocol version 2) -------------------------------
+// Header, 32 bytes, little-endian:
+//   u32 magic 'AVBS', u32 version (2), u32 kind, u32 layoutId,
+//   u64 frame, u32 bodyCount, u32 sceneBytes
+// kind 0 = keyframe: scene name (padded to 4 bytes) then 64 bytes per body
+//   (id, shape, material, dynamic, position xyz, rotation xyzw, size xyz,
+//   radius, halfLength).
+// kind 1 = pose: 28 bytes per body (position xyz, rotation xyzw) in the body
+//   order of the keyframe with the same layoutId. Everything else about a
+//   body is static, so steady-state frames carry less than half the bytes.
+// Payloads stay 4-byte aligned so viewers can read them as Float32Array.
+const uint32_t SNAPSHOT_MAGIC = 0x53425641u; // AVBS, little-endian.
+const uint32_t SNAPSHOT_VERSION = 2;
+const uint32_t SNAPSHOT_KIND_KEYFRAME = 0;
+const uint32_t SNAPSHOT_KIND_POSE = 1;
+const size_t SNAPSHOT_HEADER_BYTES = 32;
+const size_t SNAPSHOT_KEY_BODY_BYTES = 64;
+const size_t SNAPSHOT_POSE_BODY_BYTES = 28;
 
-void appendFloat3(std::vector<uint8_t> &out, const float3 &value)
+struct ByteWriter
 {
-    appendPod(out, value.x);
-    appendPod(out, value.y);
-    appendPod(out, value.z);
-}
-
-void appendQuat(std::vector<uint8_t> &out, const quat &value)
-{
-    appendPod(out, value.x);
-    appendPod(out, value.y);
-    appendPod(out, value.z);
-    appendPod(out, value.w);
-}
-
-std::vector<uint8_t> makeSnapshotBinary(const SimWorld &world, const char *sceneName, uint64_t frame)
-{
-    std::string scene = sceneName ? sceneName : "";
-    uint32_t activeBodies = 0;
-    for (const SimBodyData &body : world.bodies)
+    uint8_t *at;
+    template <typename T>
+    void put(const T &value)
     {
-        if (body.active)
-            activeBodies++;
+        std::memcpy(at, &value, sizeof(T));
+        at += sizeof(T);
     }
+};
 
-    std::vector<uint8_t> out;
-    out.reserve(32 + scene.size() + (size_t)activeBodies * 64);
-    const uint32_t magic = 0x53425641u; // AVBS, little-endian.
-    const uint32_t version = 1;
-    const uint32_t sceneBytes = (uint32_t)scene.size();
-    appendPod(out, magic);
-    appendPod(out, version);
-    appendPod(out, frame);
-    appendPod(out, sceneBytes);
-    appendPod(out, activeBodies);
-    out.insert(out.end(), scene.begin(), scene.end());
-
+// Hash of everything a pose frame does not carry. A change means viewers
+// need a new keyframe.
+uint64_t snapshotLayoutHash(const SimWorld &world, const char *sceneName, uint32_t &activeBodies)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    auto mix = [&h](uint32_t v)
+    {
+        h ^= v;
+        h *= 0x100000001b3ull;
+        h ^= h >> 29;
+    };
+    for (const char *c = sceneName ? sceneName : ""; *c; ++c)
+        mix((uint8_t)*c);
+    activeBodies = 0;
     for (size_t i = 0; i < world.bodies.size(); ++i)
     {
         const SimBodyData &body = world.bodies[i];
         if (!body.active)
             continue;
-        uint32_t id = (uint32_t)i;
-        uint32_t shape = (uint32_t)body.shape.type;
-        uint32_t material = (uint32_t)materialIdForBody(body);
-        uint32_t dynamic = body.mass > 0.0f ? 1u : 0u;
-        appendPod(out, id);
-        appendPod(out, shape);
-        appendPod(out, material);
-        appendPod(out, dynamic);
-        appendFloat3(out, body.positionLin);
-        appendQuat(out, body.positionAng);
-        appendFloat3(out, body.shape.size);
-        appendPod(out, body.shape.radius);
-        appendPod(out, body.shape.halfLength);
+        activeBodies++;
+        uint32_t f[5];
+        std::memcpy(&f[0], &body.shape.size.x, 4);
+        std::memcpy(&f[1], &body.shape.size.y, 4);
+        std::memcpy(&f[2], &body.shape.size.z, 4);
+        std::memcpy(&f[3], &body.shape.radius, 4);
+        std::memcpy(&f[4], &body.shape.halfLength, 4);
+        mix((uint32_t)i);
+        mix((uint32_t)body.shape.type | ((uint32_t)materialIdForBody(body) << 8) | (body.mass > 0.0f ? 1u << 31 : 0u));
+        for (uint32_t v : f)
+            mix(v);
     }
+    mix(activeBodies);
+    return h;
+}
+
+ByteWriter beginSnapshotFrame(std::vector<uint8_t> &out, size_t payloadBytes, uint32_t kind, uint32_t layoutId,
+                              uint64_t frame, uint32_t bodyCount, uint32_t sceneBytes)
+{
+    out.resize(wsHeaderSize(payloadBytes) + payloadBytes);
+    ByteWriter w{out.data() + writeWsHeader(out.data(), 0x2, payloadBytes)};
+    w.put(SNAPSHOT_MAGIC);
+    w.put(SNAPSHOT_VERSION);
+    w.put(kind);
+    w.put(layoutId);
+    w.put(frame);
+    w.put(bodyCount);
+    w.put(sceneBytes);
+    return w;
+}
+
+// Both builders return complete WebSocket frames; *payloadBytes receives the
+// snapshot size without the framing.
+ViewerBridgeFrame makeSnapshotKeyframe(const SimWorld &world, const char *sceneName, uint64_t frame,
+                                       uint32_t layoutId, uint32_t activeBodies, size_t *payloadBytes)
+{
+    std::string scene = sceneName ? sceneName : "";
+    size_t scenePadded = (scene.size() + 3) & ~(size_t)3;
+    size_t payload = SNAPSHOT_HEADER_BYTES + scenePadded + (size_t)activeBodies * SNAPSHOT_KEY_BODY_BYTES;
+    auto out = std::make_shared<std::vector<uint8_t>>();
+    ByteWriter w = beginSnapshotFrame(*out, payload, SNAPSHOT_KIND_KEYFRAME, layoutId, frame, activeBodies,
+                                      (uint32_t)scene.size());
+    std::memset(w.at, 0, scenePadded);
+    if (!scene.empty())
+        std::memcpy(w.at, scene.data(), scene.size());
+    w.at += scenePadded;
+
+    uint32_t written = 0;
+    for (size_t i = 0; i < world.bodies.size() && written < activeBodies; ++i)
+    {
+        const SimBodyData &body = world.bodies[i];
+        if (!body.active)
+            continue;
+        written++;
+        w.put((uint32_t)i);
+        w.put((uint32_t)body.shape.type);
+        w.put((uint32_t)materialIdForBody(body));
+        w.put((uint32_t)(body.mass > 0.0f ? 1u : 0u));
+        w.put(body.positionLin.x);
+        w.put(body.positionLin.y);
+        w.put(body.positionLin.z);
+        w.put(body.positionAng.x);
+        w.put(body.positionAng.y);
+        w.put(body.positionAng.z);
+        w.put(body.positionAng.w);
+        w.put(body.shape.size.x);
+        w.put(body.shape.size.y);
+        w.put(body.shape.size.z);
+        w.put(body.shape.radius);
+        w.put(body.shape.halfLength);
+    }
+    if (payloadBytes)
+        *payloadBytes = payload;
+    return out;
+}
+
+ViewerBridgeFrame makeSnapshotPose(const SimWorld &world, uint64_t frame, uint32_t layoutId,
+                                   uint32_t activeBodies, size_t *payloadBytes)
+{
+    size_t payload = SNAPSHOT_HEADER_BYTES + (size_t)activeBodies * SNAPSHOT_POSE_BODY_BYTES;
+    auto out = std::make_shared<std::vector<uint8_t>>();
+    ByteWriter w = beginSnapshotFrame(*out, payload, SNAPSHOT_KIND_POSE, layoutId, frame, activeBodies, 0);
+    uint32_t written = 0;
+    for (size_t i = 0; i < world.bodies.size() && written < activeBodies; ++i)
+    {
+        const SimBodyData &body = world.bodies[i];
+        if (!body.active)
+            continue;
+        written++;
+        w.put(body.positionLin.x);
+        w.put(body.positionLin.y);
+        w.put(body.positionLin.z);
+        w.put(body.positionAng.x);
+        w.put(body.positionAng.y);
+        w.put(body.positionAng.z);
+        w.put(body.positionAng.w);
+    }
+    if (payloadBytes)
+        *payloadBytes = payload;
     return out;
 }
 
@@ -871,6 +1041,8 @@ ViewerBridge::ViewerBridge()
     listenSocket = (uintptr_t)INVALID_SOCKET;
     winsockStarted = false;
     metrics = ViewerBridgeStats{};
+    layoutHash = 0;
+    layoutId = 0;
     strcpy_s(status, "Viewer bridge stopped");
 #endif
 }
@@ -888,6 +1060,7 @@ bool ViewerBridge::start(uint16_t port)
     setStatusText("Viewer bridge starting");
     running = true;
     serverThread = std::thread(&ViewerBridge::serverLoop, this, port);
+    senderThread = std::thread(&ViewerBridge::senderLoop, this);
     return true;
 #else
     (void)port;
@@ -904,8 +1077,16 @@ void ViewerBridge::stop()
     SOCKET listener = asSocket(listenSocket);
     if (listener != INVALID_SOCKET)
         closesocket(listener);
+    {
+        // Take the lock so the sender cannot miss the wakeup between its
+        // predicate check and its wait.
+        std::lock_guard<std::mutex> lock(clientsMutex);
+    }
+    sendCv.notify_all();
     if (serverThread.joinable())
         serverThread.join();
+    if (senderThread.joinable())
+        senderThread.join();
 
     {
         std::lock_guard<std::mutex> lock(clientsMutex);
@@ -924,7 +1105,7 @@ void ViewerBridge::stop()
 #endif
 }
 
-void ViewerBridge::broadcastSnapshot(const SimWorld &world, const char *sceneName, uint64_t frame)
+void ViewerBridge::broadcastSnapshot(const SimWorld &world, const char *sceneName, uint64_t frame, uint64_t worldVersion)
 {
 #if AVBD_ENABLE_VIEWER_BRIDGE && defined(_WIN32)
     if (!running || clientCount <= 0)
@@ -937,49 +1118,122 @@ void ViewerBridge::broadcastSnapshot(const SimWorld &world, const char *sceneNam
         std::lock_guard<std::mutex> lock(clientsMutex);
         for (const ViewerBridgeClient &client : clients)
         {
+            // A client whose previous snapshot is still waiting for its
+            // socket keeps that one; serializing another for it (JSON in
+            // particular costs milliseconds) would be wasted sim-thread time.
+            if (client.dead || client.latestSnapshot)
+                continue;
+            // Already holds this exact world state (paused simulation).
+            if (worldVersion != 0 && client.sentWorldVersion == worldVersion)
+                continue;
             if (client.binarySnapshots)
                 needBinary = true;
             else
                 needJson = true;
         }
     }
-    std::string json;
-    std::vector<uint8_t> binary;
+
+    if (!needJson && !needBinary)
+        return;
+
+    ViewerBridgeFrame jsonFrame;
+    ViewerBridgeFrame poseFrame;
+    ViewerBridgeFrame keyFrame;
+    size_t jsonBytes = 0;
+    size_t poseBytes = 0;
+    size_t keyBytes = 0;
+    uint32_t activeBodies = 0;
     if (needBinary)
-        binary = makeSnapshotBinary(world, sceneName, frame);
+    {
+        uint64_t hash = snapshotLayoutHash(world, sceneName, activeBodies);
+        if (layoutId == 0 || hash != layoutHash)
+        {
+            layoutHash = hash;
+            if (++layoutId == 0)
+                layoutId = 1;
+        }
+        bool needKey = false;
+        {
+            std::lock_guard<std::mutex> lock(clientsMutex);
+            for (const ViewerBridgeClient &client : clients)
+                if (!client.dead && !client.latestSnapshot && client.binarySnapshots &&
+                    client.sentLayoutId != layoutId &&
+                    (worldVersion == 0 || client.sentWorldVersion != worldVersion))
+                    needKey = true;
+        }
+        poseFrame = makeSnapshotPose(world, frame, layoutId, activeBodies, &poseBytes);
+        if (needKey)
+            keyFrame = makeSnapshotKeyframe(world, sceneName, frame, layoutId, activeBodies, &keyBytes);
+    }
     if (needJson)
-        json = makeSnapshotJson(world, sceneName, frame);
+    {
+        std::string json = makeSnapshotJson(world, sceneName, frame);
+        jsonBytes = json.size();
+        jsonFrame = makeTextFrame(json);
+    }
     float serializeMs = elapsedMs(serializeBegin, std::chrono::high_resolution_clock::now());
 
+    // Hand the frames to the sender thread. Nothing here touches a socket,
+    // so a slow or stalled viewer cannot hold up the simulation; it simply
+    // misses the frames produced while its previous snapshot is unsent.
     auto sendBegin = std::chrono::high_resolution_clock::now();
-    int sentClients = 0;
-    int failures = 0;
-    std::lock_guard<std::mutex> lock(clientsMutex);
-    for (size_t i = 0; i < clients.size();)
+    int queuedClients = 0;
+    uint64_t dropped = 0;
     {
-        SOCKET client = asSocket(clients[i].socket);
-        bool sent = clients[i].binarySnapshots ? sendBinaryFrame(client, binary) : sendTextFrame(client, json);
-        if (sent)
+        std::lock_guard<std::mutex> lock(clientsMutex);
+        for (ViewerBridgeClient &client : clients)
         {
-            sentClients++;
-            ++i;
-        }
-        else
-        {
-            failures++;
-            closesocket(client);
-            clients.erase(clients.begin() + i);
+            if (client.dead)
+                continue;
+            if (worldVersion != 0 && client.sentWorldVersion == worldVersion)
+                continue;
+            if (client.latestSnapshot)
+            {
+                dropped++;
+                continue;
+            }
+            ViewerBridgeFrame next;
+            uint32_t nextLayoutId = 0;
+            if (!client.binarySnapshots)
+            {
+                next = jsonFrame;
+            }
+            else if (client.sentLayoutId == layoutId && poseFrame)
+            {
+                next = poseFrame;
+            }
+            else
+            {
+                // Needs a keyframe. A client that joined after the scan
+                // above waits one frame for it.
+                next = keyFrame;
+                nextLayoutId = layoutId;
+            }
+            if (!next)
+                continue;
+            client.latestSnapshot = next;
+            client.latestSnapshotLayoutId = nextLayoutId;
+            client.sentWorldVersion = worldVersion;
+            queuedClients++;
         }
     }
-    clientCount = (int)clients.size();
+    sendCv.notify_one();
     float sendMs = elapsedMs(sendBegin, std::chrono::high_resolution_clock::now());
-    uint64_t reportedBytes = needBinary && !needJson ? (uint64_t)binary.size() : (uint64_t)json.size();
-    updateSnapshotStats(reportedBytes,
-                        serializeMs, sendMs, sentClients, failures);
+    if (needBinary || needJson)
+    {
+        uint64_t reportedBytes = needBinary ? (uint64_t)(keyFrame ? keyBytes : poseBytes) : (uint64_t)jsonBytes;
+        updateSnapshotStats(reportedBytes, serializeMs, sendMs, queuedClients, 0);
+    }
+    if (dropped > 0)
+    {
+        std::lock_guard<std::mutex> lock(metricsMutex);
+        metrics.droppedSnapshots += dropped;
+    }
 #else
     (void)world;
     (void)sceneName;
     (void)frame;
+    (void)worldVersion;
 #endif
 }
 
@@ -989,22 +1243,7 @@ void ViewerBridge::broadcastStatus(const char *metricsText)
     if (!running || clientCount <= 0)
         return;
 
-    std::string json = makeStatusJson(metricsText);
-    std::lock_guard<std::mutex> lock(clientsMutex);
-    for (size_t i = 0; i < clients.size();)
-    {
-        SOCKET client = asSocket(clients[i].socket);
-        if (sendTextFrame(client, json))
-        {
-            ++i;
-        }
-        else
-        {
-            closesocket(client);
-            clients.erase(clients.begin() + i);
-        }
-    }
-    clientCount = (int)clients.size();
+    enqueueReliable(makeTextFrame(makeStatusJson(metricsText)));
     updateStatusStats();
 #else
     (void)metricsText;
@@ -1017,21 +1256,7 @@ void ViewerBridge::broadcastText(const std::string &json)
     if (!running || clientCount <= 0)
         return;
 
-    std::lock_guard<std::mutex> lock(clientsMutex);
-    for (size_t i = 0; i < clients.size();)
-    {
-        SOCKET client = asSocket(clients[i].socket);
-        if (sendTextFrame(client, json))
-        {
-            ++i;
-        }
-        else
-        {
-            closesocket(client);
-            clients.erase(clients.begin() + i);
-        }
-    }
-    clientCount = (int)clients.size();
+    enqueueReliable(makeTextFrame(json));
 #else
     (void)json;
 #endif
@@ -1043,7 +1268,7 @@ bool ViewerBridge::pollCommand(SimulationCommand &command)
     std::lock_guard<std::mutex> lock(commandsMutex);
     if (commands.empty())
         return false;
-    command = commands.front();
+    command = std::move(commands.front());
     commands.pop_front();
     return true;
 #else
@@ -1179,13 +1404,25 @@ void ViewerBridge::serverLoop(uint16_t port)
     ioctlsocket(listener, FIONBIO, &nonBlocking);
 
     setStatusText("Viewer bridge listening on ws://127.0.0.1:8765");
+
+    // This thread is the only one that adds, removes or closes client
+    // sockets, so it can read from them without holding clientsMutex; the
+    // sim and sender threads only flag a client dead and leave the reaping
+    // to the loop below.
+    auto markDead = [this](SOCKET socket)
+    {
+        std::lock_guard<std::mutex> lock(clientsMutex);
+        for (ViewerBridgeClient &client : clients)
+            if (asSocket(client.socket) == socket)
+                client.dead = true;
+    };
+
+    std::vector<SOCKET> sockets;
     while (running)
     {
         SOCKET client = accept(listener, nullptr, nullptr);
         if (client != INVALID_SOCKET)
         {
-            DWORD timeoutMs = 10;
-            setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeoutMs, sizeof(timeoutMs));
             if (!performHandshake(client))
             {
                 closesocket(client);
@@ -1194,60 +1431,220 @@ void ViewerBridge::serverLoop(uint16_t port)
             {
                 u_long clientNonBlocking = 1;
                 ioctlsocket(client, FIONBIO, &clientNonBlocking);
+                BOOL noDelay = TRUE;
+                setsockopt(client, IPPROTO_TCP, TCP_NODELAY, (const char *)&noDelay, sizeof(noDelay));
+                // Room for a few whole snapshots, so a frame normally leaves
+                // in a single send() call.
+                int sendBuffer = 4 * 1024 * 1024;
+                setsockopt(client, SOL_SOCKET, SO_SNDBUF, (const char *)&sendBuffer, sizeof(sendBuffer));
 
                 {
                     std::lock_guard<std::mutex> lock(clientsMutex);
-                    clients.push_back(ViewerBridgeClient{(uintptr_t)client, false});
+                    ViewerBridgeClient entry;
+                    entry.socket = (uintptr_t)client;
+                    clients.push_back(std::move(entry));
                     clientCount = (int)clients.size();
                 }
                 setStatusText("Viewer bridge connected");
             }
         }
 
+        // Reap dead clients and snapshot the socket list.
+        sockets.clear();
         {
             std::lock_guard<std::mutex> lock(clientsMutex);
             for (size_t i = 0; i < clients.size();)
             {
-                SOCKET activeClient = asSocket(clients[i].socket);
-                std::string payload;
-                bool closed = false;
-                bool receivedFrame = receiveTextFrame(activeClient, payload, closed);
-                if (closed)
+                if (clients[i].dead)
                 {
-                    closesocket(activeClient);
+                    closesocket(asSocket(clients[i].socket));
                     clients.erase(clients.begin() + i);
                     continue;
                 }
-                if (receivedFrame)
-                {
-                    SimulationCommand command;
-                    if (parseCommandJson(payload, command))
-                    {
-                        bool binaryMode = clients[i].binarySnapshots;
-                        if (handleBridgeLocalCommand(command, binaryMode))
-                        {
-                            clients[i].binarySnapshots = binaryMode;
-                        }
-                        else
-                        {
-                            std::lock_guard<std::mutex> commandLock(commandsMutex);
-                            commands.push_back(command);
-                        }
-                    }
-                    else if (payload.find("importMesh") != std::string::npos)
-                    {
-                        // Don't leave the viewer waiting on a reply that will
-                        // never come.
-                        sendTextFrame(activeClient,
-                                      "{\"type\":\"meshImport\",\"ok\":false,\"error\":\"command parse failed\"}");
-                    }
-                }
+                sockets.push_back(asSocket(clients[i].socket));
                 ++i;
             }
             clientCount = (int)clients.size();
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        for (SOCKET activeClient : sockets)
+        {
+            // Drain everything pending (bounded, so one chatty client cannot
+            // starve the others). Receive and parse run unlocked: a mesh
+            // import is megabytes of JSON.
+            for (int drained = 0; drained < 64; ++drained)
+            {
+                std::string payload;
+                bool closed = false;
+                bool receivedFrame = receiveTextFrame(activeClient, payload, closed);
+                if (closed)
+                {
+                    markDead(activeClient);
+                    break;
+                }
+                if (!receivedFrame)
+                    break;
+
+                SimulationCommand command;
+                if (parseCommandJson(payload, command))
+                {
+                    bool binaryMode = false;
+                    if (handleBridgeLocalCommand(command, binaryMode))
+                    {
+                        std::lock_guard<std::mutex> lock(clientsMutex);
+                        for (ViewerBridgeClient &entry : clients)
+                        {
+                            if (asSocket(entry.socket) != activeClient)
+                                continue;
+                            entry.binarySnapshots = binaryMode;
+                            // Whatever is queued is in the old format, and a
+                            // binary client must start from a keyframe.
+                            entry.latestSnapshot.reset();
+                            entry.latestSnapshotLayoutId = 0;
+                            entry.sentLayoutId = 0;
+                            entry.sentWorldVersion = 0;
+                        }
+                    }
+                    else
+                    {
+                        std::lock_guard<std::mutex> commandLock(commandsMutex);
+                        commands.push_back(std::move(command));
+                    }
+                }
+                else if (payload.find("importMesh") != std::string::npos)
+                {
+                    // Don't leave the viewer waiting on a reply that will
+                    // never come.
+                    ViewerBridgeFrame reply = makeTextFrame(
+                        "{\"type\":\"meshImport\",\"ok\":false,\"error\":\"command parse failed\"}");
+                    {
+                        std::lock_guard<std::mutex> lock(clientsMutex);
+                        for (ViewerBridgeClient &entry : clients)
+                            if (asSocket(entry.socket) == activeClient && !entry.dead)
+                                entry.reliable.push_back(reply);
+                    }
+                    sendCv.notify_one();
+                }
+            }
+        }
+
+        // Sleep until a socket has something to read (or a short timeout,
+        // which also bounds how long a dead client waits to be reaped).
+        fd_set readSet;
+        FD_ZERO(&readSet);
+        FD_SET(listener, &readSet);
+        for (size_t i = 0; i < sockets.size() && i + 1 < FD_SETSIZE; ++i)
+            FD_SET(sockets[i], &readSet);
+        timeval timeout = {0, 5000};
+        if (select(0, &readSet, 0, 0, &timeout) == SOCKET_ERROR)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+}
+
+void ViewerBridge::enqueueReliable(const ViewerBridgeFrame &frame)
+{
+    // A client that lets this many status/reply messages pile up is not
+    // reading at all.
+    const size_t maxQueued = 1024;
+    {
+        std::lock_guard<std::mutex> lock(clientsMutex);
+        for (ViewerBridgeClient &client : clients)
+        {
+            if (client.dead)
+                continue;
+            if (client.reliable.size() >= maxQueued)
+                client.dead = true;
+            else
+                client.reliable.push_back(frame);
+        }
+    }
+    sendCv.notify_one();
+}
+
+// Owns every write to a client socket. Sockets are non-blocking, so all the
+// send() calls below return immediately and holding clientsMutex across them
+// never stalls the sim thread's enqueue for long.
+void ViewerBridge::senderLoop()
+{
+    const auto stallLimit = std::chrono::seconds(5);
+    int failures = 0;
+    std::unique_lock<std::mutex> lock(clientsMutex);
+    while (running)
+    {
+        bool blocked = false;
+        auto now = std::chrono::steady_clock::now();
+        for (ViewerBridgeClient &client : clients)
+        {
+            while (!client.dead)
+            {
+                if (!client.inflight)
+                {
+                    if (!client.reliable.empty())
+                    {
+                        client.inflight = std::move(client.reliable.front());
+                        client.reliable.pop_front();
+                    }
+                    else if (client.latestSnapshot)
+                    {
+                        client.inflight = std::move(client.latestSnapshot);
+                        client.latestSnapshot.reset();
+                        if (client.latestSnapshotLayoutId != 0)
+                            client.sentLayoutId = client.latestSnapshotLayoutId;
+                        client.latestSnapshotLayoutId = 0;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                    client.inflightOffset = 0;
+                    client.stallBegin = now;
+                }
+
+                const std::vector<uint8_t> &data = *client.inflight;
+                size_t remaining = data.size() - client.inflightOffset;
+                int chunk = send(asSocket(client.socket), (const char *)data.data() + client.inflightOffset,
+                                 (int)std::min<size_t>(remaining, (size_t)1 << 24), 0);
+                if (chunk > 0)
+                {
+                    client.inflightOffset += (size_t)chunk;
+                    client.stallBegin = now;
+                    if (client.inflightOffset >= data.size())
+                        client.inflight.reset();
+                    continue;
+                }
+                if (chunk == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK && now - client.stallBegin < stallLimit)
+                {
+                    blocked = true; // socket buffer full: retry shortly
+                    break;
+                }
+                client.dead = true; // error, or no progress for stallLimit
+                failures++;
+            }
+        }
+
+        if (failures > 0)
+        {
+            std::lock_guard<std::mutex> metricsLock(metricsMutex);
+            metrics.sendFailures += failures;
+            failures = 0;
+        }
+
+        if (blocked)
+        {
+            sendCv.wait_for(lock, std::chrono::milliseconds(2));
+        }
+        else
+        {
+            sendCv.wait(lock, [this]
+            {
+                if (!running)
+                    return true;
+                for (const ViewerBridgeClient &client : clients)
+                    if (!client.dead && (!client.reliable.empty() || client.latestSnapshot))
+                        return true;
+                return false;
+            });
+        }
     }
 }
 #endif

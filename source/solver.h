@@ -104,7 +104,6 @@ struct SimWorld
     std::vector<ForceId> springIds;
     std::vector<ForceId> ignoreCollisionIds;
     std::vector<ForceId> manifoldIds;
-    std::vector<std::vector<ForceId>> bodyConstraintIds;
     std::vector<BodyId> freeBodyIds;
     std::vector<ForceId> freeConstraintIds;
 

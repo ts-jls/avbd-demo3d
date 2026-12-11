@@ -199,16 +199,19 @@ function decodeBinarySnapshotHeader(buffer) {
   }
   const version = view.getUint32(offset, true);
   offset += 4;
-  if (version !== 1) {
+  if (version !== 2) {
     throw new Error(`Unsupported binary snapshot version ${version}`);
   }
+  const kind = view.getUint32(offset, true);
+  offset += 8; // kind, layoutId
   const frame = Number(view.getBigUint64(offset, true));
   offset += 8;
-  const sceneBytes = view.getUint32(offset, true);
-  offset += 4;
   const bodyCount = view.getUint32(offset, true);
-  offset += 4 + sceneBytes;
-  const bytesPerBody = 64;
+  offset += 4;
+  const sceneBytes = view.getUint32(offset, true);
+  offset += 4 + ((sceneBytes + 3) & ~3);
+  // Keyframes carry full body records; pose frames only position + rotation.
+  const bytesPerBody = kind === 0 ? 64 : 28;
   if (buffer.byteLength < offset + bodyCount * bytesPerBody) {
     throw new Error("Truncated binary snapshot body payload");
   }

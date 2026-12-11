@@ -11,6 +11,8 @@
     "smoke:samples": "node scripts/sample-smoke.mjs",
     "smoke:bridge": "node scripts/bridge-smoke.mjs",
     "smoke:bridge:binary": "node scripts/bridge-smoke.mjs --binary true",
+    "smoke:bridge:backpressure": "node scripts/bridge-backpressure-smoke.mjs",
+    "smoke:bridge:hardening": "node scripts/bridge-hardening-smoke.mjs",
     "smoke:bridge:backend": "node scripts/bridge-smoke.mjs --command physicsBackend --value webgpu-avbd --expect-status-contains \"WebGPU AVBD\" --timeout 12000",
     "smoke:server:gpu": "node scripts/gpu-server-smoke.mjs",
     "smoke:contracts": "node scripts/viewer-contract-smoke.mjs",

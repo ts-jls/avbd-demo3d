@@ -150,7 +150,6 @@ struct GpuAvbdParams
 };
 
 const uint32_t COLOR_SLOT_STRIDE = 256; // dynamic uniform offset alignment
-const uint32_t MAX_COLOR_SLOTS = 256;
 
 const char *AVBD_SOLVER_WGSL = R"(
 struct Body {
@@ -1271,7 +1270,11 @@ struct WebGpuAvbdBackend : PhysicsBackend
         return ctx->device.CreateBuffer(&desc);
     }
 
-    bool growStorage(wgpu::Buffer &buf, uint64_t &capacityBytes, uint64_t neededBytes, bool copySrc)
+    // preserve: carry the old contents into the grown buffer. Needed for
+    // state that lives only on the GPU (sphere warmstart); buffers that are
+    // fully re-uploaded every frame skip the copy.
+    bool growStorage(wgpu::Buffer &buf, uint64_t &capacityBytes, uint64_t neededBytes, bool copySrc,
+                     bool preserve = false)
     {
         if (buf != nullptr && capacityBytes >= neededBytes)
             return true;
@@ -1279,9 +1282,18 @@ struct WebGpuAvbdBackend : PhysicsBackend
         while (newCap < neededBytes)
             newCap *= 2;
         wgpu::BufferUsage usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
-        if (copySrc)
+        if (copySrc || preserve)
             usage = usage | wgpu::BufferUsage::CopySrc;
+        wgpu::Buffer old = buf;
+        uint64_t oldCap = capacityBytes;
         buf = makeBuffer(newCap, usage);
+        if (preserve && old != nullptr && buf != nullptr && oldCap > 0)
+        {
+            wgpu::CommandEncoder encoder = ctx->device.CreateCommandEncoder();
+            encoder.CopyBufferToBuffer(old, 0, buf, 0, oldCap);
+            wgpu::CommandBuffer commands = encoder.Finish();
+            ctx->queue.Submit(1, &commands);
+        }
         capacityBytes = newCap;
         bindGroupsDirty = true;
         return buf != nullptr;
@@ -1415,8 +1427,9 @@ bool WebGpuAvbdBackend::ensureBuffers(uint64_t bodyCount, uint64_t contactCount,
         uint32_t slots = colorSlotsCapacity > 0 ? colorSlotsCapacity : 32;
         while (slots < colorCount)
             slots *= 2;
-        if (slots > MAX_COLOR_SLOTS)
-            slots = MAX_COLOR_SLOTS;
+        // No upper bound: a body with hundreds of dynamic neighbours needs
+        // that many colors, and the CPU iterate fallback cannot stand in
+        // because sphere-sphere pairs have no CPU manifolds on this path.
         colorParamsBuffer = makeBuffer((uint64_t)slots * COLOR_SLOT_STRIDE, wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst);
         colorSlotsCapacity = slots;
         bindGroupsDirty = true;
@@ -1431,7 +1444,9 @@ bool WebGpuAvbdBackend::ensureBuffers(uint64_t bodyCount, uint64_t contactCount,
     ok = ok && growStorage(adjEntriesBuffer, adjEntriesCapacity, (adjEntryCount > 0 ? adjEntryCount : 1) * sizeof(uint32_t), false);
     ok = ok && growStorage(solvedBodiesBuffer, solvedBodiesCapacity, (solvedCount > 0 ? solvedCount : 1) * sizeof(uint32_t), false);
     uint64_t stateSlots = sphereSlotLastSeen.size() > 0 ? sphereSlotLastSeen.size() : 1;
-    ok = ok && growStorage(sphereStateBuffer, sphereStateCapacity, stateSlots * 4 * sizeof(float), false);
+    // Warmstart state for persistent sphere pairs exists only on the GPU, so
+    // growth must keep it or every contact restarts at minimum penalty.
+    ok = ok && growStorage(sphereStateBuffer, sphereStateCapacity, stateSlots * 4 * sizeof(float), false, true);
     if (!ok)
         return false;
 
@@ -2134,7 +2149,7 @@ void WebGpuAvbdBackend::step(Solver &solver)
     g_avbdGpuStats.submitMs = 0.0f;
     g_avbdGpuStats.waitMs = 0.0f;
     g_avbdGpuStats.applyMs = 0.0f;
-    if (!solvedBodiesFlat.empty() && (uint32_t)colorRanges.size() <= MAX_COLOR_SLOTS)
+    if (!solvedBodiesFlat.empty())
     {
         Clock::time_point begin = Clock::now();
         frameWaitMs = 0.0f;

@@ -1016,12 +1016,22 @@ int main(int argc, char **argv)
     auto lastMetricsPrint = Clock::now();
     int statusFrame = 0;
     int tickOverruns = 0;
+    // Bumped whenever the world may have changed, so a paused simulation
+    // stops re-serializing an identical snapshot every tick.
+    uint64_t worldVersion = 1;
+
+#ifdef _WIN32
+    // The default 15.6 ms scheduler quantum makes sleep_until overshoot a
+    // 16.7 ms tick by up to a whole quantum.
+    HANDLE tickTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+#endif
 
     while (running)
     {
         SimulationCommand command;
         while (bridge.pollCommand(command))
         {
+            worldVersion++;
             if (isPhysicsBackendCommand(command))
             {
                 if (!command.stringValue.empty())
@@ -1032,13 +1042,16 @@ int main(int argc, char **argv)
         }
 
         if (!host.isPaused())
+        {
             host.stepFrame();
+            worldVersion++;
+        }
 
         if (!noStream)
         {
             for (const std::string &message : host.takeOutboundMessages())
                 bridge.broadcastText(message);
-            bridge.broadcastSnapshot(host.world(), host.currentSceneName(), host.nextSnapshotFrame());
+            bridge.broadcastSnapshot(host.world(), host.currentSceneName(), host.nextSnapshotFrame(), worldVersion);
             if ((statusFrame++ % 30) == 0)
             {
                 std::string metrics = combinedMetricsText(host, bridge, tickOverruns);
@@ -1067,6 +1080,20 @@ int main(int argc, char **argv)
         }
 
         nextTick += std::chrono::duration_cast<Clock::duration>(tick);
+#ifdef _WIN32
+        if (tickTimer != nullptr)
+        {
+            auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(nextTick - Clock::now()).count();
+            if (remaining > 0)
+            {
+                LARGE_INTEGER due;
+                due.QuadPart = -(remaining / 100); // relative, 100 ns units
+                if (SetWaitableTimer(tickTimer, &due, 0, nullptr, nullptr, FALSE))
+                    WaitForSingleObject(tickTimer, INFINITE);
+            }
+        }
+        else
+#endif
         std::this_thread::sleep_until(nextTick);
         if (Clock::now() > nextTick + std::chrono::milliseconds(250))
         {
@@ -1075,6 +1102,10 @@ int main(int argc, char **argv)
         }
     }
 
+#ifdef _WIN32
+    if (tickTimer != nullptr)
+        CloseHandle(tickTimer);
+#endif
     bridge.stop();
     std::printf("Shutdown complete.\n");
     return 0;

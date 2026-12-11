@@ -15,6 +15,7 @@
 
 #include <chrono>
 #include <cctype>
+#include <cmath>
 #include <iomanip>
 #include <sstream>
 
@@ -172,12 +173,19 @@ bool SimulationHost::applyCommand(const SimulationCommand &command)
     {
         if (!command.hasNumber)
             return false;
-        solverInstance.dt = (float)command.numberValue;
+        // A zero, negative or non-finite step divides by zero in the solver
+        // and poisons every body; a huge one explodes the scene.
+        float dt = (float)command.numberValue;
+        if (!std::isfinite(dt) || dt < 1.0e-4f || dt > 0.1f)
+            return false;
+        solverInstance.dt = dt;
         return true;
     }
     if (name == "setgravity" || name == "gravity")
     {
         if (!command.hasNumber)
+            return false;
+        if (!std::isfinite((float)command.numberValue))
             return false;
         solverInstance.gravity = (float)command.numberValue;
         return true;
