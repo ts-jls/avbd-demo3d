@@ -602,7 +602,7 @@ bool isPhysicsBackendCommand(const SimulationCommand &command)
     return name == "physicsbackend" || name == "setphysicsbackend";
 }
 
-int runBenchmark(const char *scene, int frames, int warmupFrames, bool resetAfterWarmup, bool noStream, uint16_t port, const char *physicsBackend, bool collisionOnly, int iterations, bool hasGravityOverride, float gravityOverride, const char *broadphase)
+int runBenchmark(const char *scene, int frames, int warmupFrames, bool resetAfterWarmup, bool noStream, uint16_t port, const char *physicsBackend, bool collisionOnly, int iterations, bool hasGravityOverride, float gravityOverride, const char *broadphase, bool frictionlessSpheres)
 {
     if (frames <= 0)
         frames = 600;
@@ -624,6 +624,8 @@ int runBenchmark(const char *scene, int frames, int warmupFrames, bool resetAfte
     applyBroadphaseMode(host.solver(), broadphase);
     if (iterations > 0)
         host.solver().iterations = iterations;
+    if (frictionlessSpheres)
+        host.solver().sphereContactFriction = false;
     if (hasGravityOverride)
         host.solver().gravity = gravityOverride;
     host.solver().world.syncFromLegacy(host.solver());
@@ -974,7 +976,7 @@ int main(int argc, char **argv)
         tickRate = 60.0;
 
     if (benchmarkScene || benchmarkFrames > 0)
-        return runBenchmark(benchmarkScene ? benchmarkScene : scene, benchmarkFrames, benchmarkWarmupFrames, resetAfterWarmup, noStream, port, physicsBackend, collisionOnly, iterations, hasGravityOverride, gravityOverride, broadphase);
+        return runBenchmark(benchmarkScene ? benchmarkScene : scene, benchmarkFrames, benchmarkWarmupFrames, resetAfterWarmup, noStream, port, physicsBackend, collisionOnly, iterations, hasGravityOverride, gravityOverride, broadphase, hasFlag(argc, argv, "--frictionless-spheres"));
     if (compareScene || compareFrames > 0)
         return runBackendComparison(compareScene ? compareScene : scene, compareFrames, compareBackend ? compareBackend : physicsBackend, iterations);
 
@@ -994,6 +996,8 @@ int main(int argc, char **argv)
     applyBroadphaseMode(host.solver(), broadphase);
     if (iterations > 0)
         host.solver().iterations = iterations;
+    if (hasFlag(argc, argv, "--frictionless-spheres"))
+        host.solver().sphereContactFriction = false;
     if (hasGravityOverride)
         host.solver().gravity = gravityOverride;
 

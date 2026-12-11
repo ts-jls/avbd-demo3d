@@ -91,7 +91,7 @@ struct GpuAvbdBody
     float inertialLin[4];
     float inertialAng[4];
     float moment[4];   // xyz inertia diagonal, w shape type
-    float shape[4];    // x radius, y halfLength
+    float shape[4];    // x radius, y halfLength, z friction (0 when sphere friction is off)
     float velocity[4]; // xyz linear velocity at q- (for the swept-sphere test)
     float halfSize[4]; // xyz box half extents
 };
@@ -305,16 +305,46 @@ fn qrot(q : vec4<f32>, v : vec3<f32>) -> vec3<f32> {
     return v + t * q.w + cross(u, t);
 }
 
-// maths.h operator-(quat, quat): 2 * vec(a * inverse(b)); quats stay unit.
-// q and -q are the same rotation, so the sign of w picks the shortest arc.
+// maths.h operator-(quat, quat): rotation vector taking b to a (exact log
+// map, shortest arc); quats stay unit.
 fn qsub(a : vec4<f32>, b : vec4<f32>) -> vec3<f32> {
     let q = qmul(a, qconj(b));
-    return q.xyz * select(2.0, -2.0, q.w < 0.0);
+    let s = length(q.xyz);
+    let sgn = select(1.0, -1.0, q.w < 0.0);
+    if (s < 1.0e-6) {
+        return q.xyz * (2.0 * sgn);
+    }
+    return q.xyz * (2.0 * atan2(s, q.w * sgn) * sgn / s);
 }
 
-// maths.h operator+(quat, float3): normalize(a + quat(b,0)*a*0.5)
+// maths.h operator+(quat, float3): rotate q by the rotation vector w (exact
+// exponential map, the inverse of qsub).
 fn qaddv(q : vec4<f32>, w : vec3<f32>) -> vec4<f32> {
-    return normalize(q + qmul(vec4<f32>(w, 0.0), q) * 0.5);
+    let angle = length(w);
+    if (angle < 1.0e-6) {
+        return normalize(q + qmul(vec4<f32>(w, 0.0), q) * 0.5);
+    }
+    return normalize(qmul(vec4<f32>(w * (sin(angle * 0.5) / angle), cos(angle * 0.5)), q));
+}
+
+// maths.h addRotationBounded: apply the update w to q, keeping the total
+// rotation away from `start` (orientation at the start of the step) bounded,
+// so no rotation difference ever wraps past pi and flips sign.
+const MAX_STEP_ROTATION : f32 = 1.5;
+
+fn qaddBounded(q : vec4<f32>, w : vec3<f32>, start : vec4<f32>) -> vec4<f32> {
+    var step = w;
+    let w2 = dot(w, w);
+    if (w2 > MAX_STEP_ROTATION * MAX_STEP_ROTATION) {
+        step = w * (MAX_STEP_ROTATION / sqrt(w2));
+    }
+    var r = qaddv(q, step);
+    let d = qmul(r, qconj(start));
+    if (abs(d.w) < 0.7316889) {
+        let total = qsub(r, start);
+        r = qaddv(start, total * (MAX_STEP_ROTATION / length(total)));
+    }
+    return r;
 }
 
 // ---- contact offset (port of manifold.cpp contactOffsetWorld) ----
@@ -536,7 +566,13 @@ fn primal(@builtin(global_invocation_id) gid : vec3<u32>) {
             let rW = select(ev.rBW, ev.rAW, isA);
             let jAng = M3(cross(rW, jLin.r0), cross(rW, jLin.r1), cross(rW, jLin.r2));
 
-            let Kd = m3diag(c.penalty.xyz);
+            // Sliding contact: stiffness of the capped friction force, with
+            // PENALTY_MIN as the floor (see Manifold::updatePrimal).
+            var kT = c.penalty.yz;
+            if (ev.preFs > ev.bounds && ev.preFs > 0.0) {
+                kT = max(kT * (ev.bounds / ev.preFs), min(kT, vec2<f32>(PENALTY_MIN)));
+            }
+            let Kd = m3diag(vec3<f32>(c.penalty.x, kT));
             let jLinT = m3t(jLin);
             let jAngT = m3t(jAng);
             let jAngTk = m3m(jAngT, Kd);
@@ -627,7 +663,7 @@ fn primal(@builtin(global_invocation_id) gid : vec3<u32>) {
 
     let dx = ldlSolve(lhsLin, lhsAng, lhsCross, -rhsLin, -rhsAng);
     bodies[bi].posLin = vec4<f32>(body.posLin.xyz + dx.lin, mass);
-    bodies[bi].posAng = qaddv(body.posAng, dx.ang);
+    bodies[bi].posAng = qaddBounded(body.posAng, dx.ang, body.initialAng);
 }
 
 )" R"(
@@ -718,8 +754,9 @@ fn constraintDual(@builtin(global_invocation_id) gid : vec3<u32>) {
 // ---- GPU sphere narrowphase: sphere-sphere, dynamic sphere vs static box,
 // dynamic sphere vs static cylinder. Exact ports of addRoundContact /
 // collideRoundBox (sphere path) / collideCylinderRound at q- positions, plus
-// Manifold::initialize's warmstart for round shapes (sphere contacts are
-// frictionless, so only normal lambda/penalty persist). ----
+// Manifold::initialize's warmstart for sphere contacts. Each pair keeps
+// (lambdaN, penaltyN, penaltyT1, penaltyT2): tangential stiffness carries
+// over, the friction force does not (see Manifold::initialize). ----
 
 struct NarrowphaseHit {
     hit : bool,
@@ -1010,12 +1047,17 @@ fn sphereNarrowphase(@builtin(global_invocation_id) gid : vec3<u32>) {
         let diff = result.xA - result.xB;
         let c0 = vec3<f32>(dot(n, diff) + params.misc.y, dot(t1, diff), dot(t2, diff));
 
-        var lambdaN = 0.0;
-        var penaltyN = PENALTY_MIN;
+        let mu = sqrt(bA.shape.z * bB.shape.z);
+        var lambda = vec3<f32>(0.0);
+        var penalty = vec3<f32>(PENALTY_MIN);
         if (fresh == 0u) {
             let st = sphereState[stateSlot];
-            lambdaN = st.x * params.dtAlphaBeta.y * params.misc.x;
-            penaltyN = clamp(st.y * params.misc.x, PENALTY_MIN, PENALTY_MAX);
+            lambda.x = st.x * params.dtAlphaBeta.y * params.misc.x;
+            penalty.x = clamp(st.y * params.misc.x, PENALTY_MIN, PENALTY_MAX);
+            if (mu > 0.0) {
+                penalty.y = clamp(st.z * params.misc.x, PENALTY_MIN, PENALTY_MAX);
+                penalty.z = clamp(st.w * params.misc.x, PENALTY_MIN, PENALTY_MAX);
+            }
         }
 
         // Local offsets (addContact): needed by contactOffsetWorld for the
@@ -1023,14 +1065,14 @@ fn sphereNarrowphase(@builtin(global_invocation_id) gid : vec3<u32>) {
         let rAL = qrot(qconj(bA.initialAng), result.xA - bA.initialLin.xyz);
         let rBL = qrot(qconj(bB.initialAng), result.xB - bB.initialLin.xyz);
 
-        rec.n = vec4<f32>(n, 0.0); // sphere contacts are frictionless
+        rec.n = vec4<f32>(n, mu);
         rec.t1 = vec4<f32>(t1, 0.0);
         rec.t2 = vec4<f32>(t2, 0.0);
         rec.rA = vec4<f32>(rAL, 0.0);
         rec.rB = vec4<f32>(rBL, 0.0);
         rec.c0 = vec4<f32>(c0, 0.0);
-        rec.lambda = vec4<f32>(lambdaN, 0.0, 0.0, 0.0);
-        rec.penalty = vec4<f32>(penaltyN, PENALTY_MIN, PENALTY_MIN, 0.0);
+        rec.lambda = vec4<f32>(lambda, 0.0);
+        rec.penalty = vec4<f32>(penalty, 0.0);
     }
     contacts[slot] = rec;
 }
@@ -1045,7 +1087,7 @@ fn spherePersist(@builtin(global_invocation_id) gid : vec3<u32>) {
     let stateSlot = adjEntries[base + 2u];
     let slot = params.sphere.z + p;
     let c = contacts[slot];
-    sphereState[stateSlot] = vec4<f32>(c.lambda.x, c.penalty.x, 0.0, 0.0);
+    sphereState[stateSlot] = vec4<f32>(c.lambda.x, c.penalty.xyz);
 }
 )";
 
@@ -1569,7 +1611,7 @@ void WebGpuAvbdBackend::buildFrame(Solver &solver)
         g.moment[3] = (float)b->shape.type;
         g.shape[0] = b->shape.radius;
         g.shape[1] = b->shape.halfLength;
-        g.shape[2] = 0.0f;
+        g.shape[2] = solver.sphereContactFriction ? b->friction : 0.0f;
         g.shape[3] = 0.0f;
         g.velocity[0] = b->velocityLin.x;
         g.velocity[1] = b->velocityLin.y;
@@ -2112,6 +2154,13 @@ void WebGpuAvbdBackend::applyGpuPairRollingFriction(Solver &solver)
         }
         if (!hit)
             continue;
+
+        if (solver.sphereContactFriction)
+        {
+            solver.applySphereRollingResistance(sphere);
+            solver.world.updateBodyFromRigid(sphere);
+            continue;
+        }
 
         float blend = clamp(materialFriction * 0.08f, 0.0f, 0.18f);
         float3 rWorld = -normal * sphere->shape.radius;

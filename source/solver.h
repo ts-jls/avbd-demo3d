@@ -257,6 +257,10 @@ struct Joint : Force
     float stiffnessLin, stiffnessAng, fracture;
     float torqueArm;
     bool broken;
+    // For a world anchor (bodyA null) that the caller moves: how far rA moved
+    // since the last step. A rigid joint only closes 1% of the error it starts
+    // a step with, so without this the body would trail a moving anchor.
+    float3 anchorStep;
 
     Joint(Solver *solver, Rigid *bodyA, Rigid *bodyB, float3 rA, float3 rB, float stiffnessLin = INFINITY, float stiffnessAng = 0.0f, float fracture = INFINITY);
 
@@ -366,6 +370,31 @@ struct Solver
     float spatialHashCellSize;
     bool skipIgnoreCollisionSolverWork;
     bool skipJointSolverWork;
+    // Coulomb friction on contacts that involve a sphere. Off restores the
+    // old model: frictionless sphere contacts plus a post-step rolling blend.
+    bool sphereContactFriction;
+    // Rolling resistance coefficient for a sphere on a static body: the
+    // resisting torque is coefficient * weight * radius. Reset by clear().
+    float sphereRollingResistance;
+    static constexpr float DEFAULT_SPHERE_ROLLING_RESISTANCE = 0.02f;
+    // Scene-owned tilting surface: a body hinged along one edge whose far
+    // edge hangs from `lift`, a joint to a world point that advanceTilt()
+    // moves along an arc about `pivot`. Reset by clear().
+    struct TiltControl
+    {
+        Joint *lift = 0;
+        float3 pivot = {0, 0, 0};
+        float radius = 0.0f;
+        float angle = 0.0f;    // current, radians
+        float target = 0.0f;   // commanded, radians
+        float maxAngle = 0.0f; // radians
+        float velocity = 0.0f; // current, radians per second
+        float rate = 0.0f;     // top speed, radians per second
+        float accel = 0.0f;    // radians per second squared
+    };
+    TiltControl tilt;
+    bool setTiltTargetDegrees(float degrees);
+    void advanceTilt();
     bool skipIgnoreCollisionInitializationWork;
     bool skipJointInitializationWork;
     bool deepProfiling;
@@ -387,6 +416,7 @@ struct Solver
     Rigid *pick(float3 origin, float3 dir, float3 &local);
     void clear();
     void defaultParams();
+    void applySphereRollingResistance(Rigid *sphere) const;
     void step();
     void stepCpuReference(bool worldAlreadySynced = false);
 

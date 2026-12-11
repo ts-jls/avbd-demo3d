@@ -52,6 +52,8 @@
           <option>Capsule Stack</option>
           <option>Cylinder Stack</option>
           <option>Bridge</option>
+          <option>Friction Tilt Ramp</option>
+          <option>Sphere Friction Ramp</option>
         </select>
         <label for="native-backend">Backend</label>
         <select id="native-backend" data-testid="native-backend">
@@ -71,6 +73,12 @@
         <button id="mesh-import" data-testid="mesh-import">Import</button>
         <label for="marble-toggle">Marbles</label>
         <input type="checkbox" id="marble-toggle" data-testid="marble-toggle" checked />
+
+        <span id="ramp-controls" data-testid="ramp-controls" hidden>
+          <label for="ramp-angle">Ramp</label>
+          <input type="range" id="ramp-angle" data-testid="ramp-angle" min="0" max="60" step="0.5" value="0" />
+          <strong id="ramp-readout" data-testid="ramp-readout">0.0&deg;</strong>
+        </span>
 
         <button id="native-pause" data-testid="native-pause">Pause</button>
         <button id="native-step" data-testid="native-step">Step</button>

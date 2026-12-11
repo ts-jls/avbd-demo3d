@@ -47,6 +47,11 @@ run("AVBD GPU solver soft body", npmBin, ["run", "benchmark:gpu-avbd-softbody"])
 // 300 mutually overlapping spheres need 300 colors; must stay on the GPU path.
 run("AVBD GPU solver past 256 colors", npmBin, ["run", "benchmark:gpu-avbd-colors"]);
 run("AVBD GPU solver vs CPU reference", npmBin, ["run", "benchmark:gpu-avbd-compare"]);
+// Sphere friction against closed-form sliding and rolling answers, both backends.
+run("Sphere friction vs theory (GPU)", npmBin, ["run", "check:sphere-friction"]);
+run("Sphere friction vs theory (CPU)", npmBin, ["run", "check:sphere-friction:cpu"]);
+run("Box friction on the tilt ramp vs theory (GPU)", npmBin, ["run", "check:tilt-ramp"]);
+run("Box friction on the tilt ramp vs theory (CPU)", npmBin, ["run", "check:tilt-ramp:cpu"]);
 
 if (includeBrowserSmoke) {
   run("sample viewer smoke", npmBin, ["run", "smoke:samples"]);

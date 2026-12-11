@@ -266,16 +266,72 @@ inline quat operator+(quat a, quat b)
     return {a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w};
 }
 
+// Rotation vector (axis * angle) taking b to a: the exact log map, along the
+// shortest arc (q and -q are the same rotation). The small-angle form
+// 2 * vec(a * inverse(b)) reads a rotation of angle t as 2 sin(t/2), which
+// bleeds spin every step and cannot represent more than 2 rad per step.
 inline float3 operator-(quat a, quat b)
 {
-    // q and -q are the same rotation; the sign of w picks the shortest arc.
     quat d = a * inverse(b);
-    return d.vec() * (d.w < 0.0f ? -2.0f : 2.0f);
+    float s2 = d.x * d.x + d.y * d.y + d.z * d.z;
+    float sign = d.w < 0.0f ? -1.0f : 1.0f;
+    if (s2 < 0.0625f)
+    {
+        // Under about 29 degrees: series for asin(s) / s, exact to float precision.
+        float k = 1.0f + s2 * (1.0f / 6.0f + s2 * (3.0f / 40.0f + s2 * (15.0f / 336.0f + s2 * (105.0f / 3456.0f))));
+        return d.vec() * (2.0f * sign * k);
+    }
+    float s = sqrtf(s2);
+    return d.vec() * (2.0f * atan2f(s, d.w * sign) * sign / s);
 }
 
+// Rotate a by the rotation vector b: the exact exponential map, the inverse
+// of operator-(quat, quat) above.
 inline quat operator+(quat a, float3 b)
 {
-    return normalize(a + quat{b.x, b.y, b.z, 0} * a * 0.5f);
+    float a2 = b.x * b.x + b.y * b.y + b.z * b.z;
+    float k, c;
+    if (a2 < 0.25f)
+    {
+        // Under half a radian: series for sin(t/2) / t and cos(t/2).
+        k = 0.5f - a2 * (1.0f / 48.0f - a2 * (1.0f / 3840.0f - a2 * (1.0f / 645120.0f)));
+        c = 1.0f - a2 * (1.0f / 8.0f - a2 * (1.0f / 384.0f - a2 * (1.0f / 46080.0f)));
+    }
+    else
+    {
+        float angle = sqrtf(a2);
+        k = sinf(angle * 0.5f) / angle;
+        c = cosf(angle * 0.5f);
+    }
+    return normalize(quat{b.x * k, b.y * k, b.z * k, c} * a);
+}
+
+// Largest rotation a body may make in one step. Rotation differences are
+// read along the shortest arc, so a turn past pi reads as a turn the other
+// way; staying well short of that keeps every constraint's sign right.
+#define MAX_STEP_ROTATION 1.5f
+
+// Apply the rotation update b to a without letting the total rotation away
+// from `start` (the orientation at the start of the step) pass the bound.
+inline quat addRotationBounded(quat a, float3 b, quat start)
+{
+    float b2 = b.x * b.x + b.y * b.y + b.z * b.z;
+    if (b2 > MAX_STEP_ROTATION * MAX_STEP_ROTATION)
+    {
+        float k = MAX_STEP_ROTATION / sqrtf(b2);
+        b = {b.x * k, b.y * k, b.z * k};
+    }
+    quat q = a + b;
+    // |w| of the relative rotation below cos(bound / 2) means the bound is passed.
+    quat d = q * inverse(start);
+    if (fabsf(d.w) < 0.7316889f)
+    {
+        float3 total = q - start;
+        float len = sqrtf(total.x * total.x + total.y * total.y + total.z * total.z);
+        float k = MAX_STEP_ROTATION / len;
+        q = start + float3{total.x * k, total.y * k, total.z * k};
+    }
+    return q;
 }
 
 // Math functions

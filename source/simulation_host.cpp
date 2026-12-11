@@ -109,6 +109,7 @@ bool &SimulationHost::pausedRef()
 void SimulationHost::stepFrame()
 {
     auto begin = std::chrono::high_resolution_clock::now();
+    solverInstance.advanceTilt();
     solverInstance.step();
     auto end = std::chrono::high_resolution_clock::now();
     lastStepMs = elapsedMs(begin, end);
@@ -189,6 +190,13 @@ bool SimulationHost::applyCommand(const SimulationCommand &command)
             return false;
         solverInstance.gravity = (float)command.numberValue;
         return true;
+    }
+    if (name == "setrampangle" || name == "rampangle")
+    {
+        // Degrees; only scenes with a tilting surface accept it.
+        if (!command.hasNumber)
+            return false;
+        return solverInstance.setTiltTargetDegrees((float)command.numberValue);
     }
     if (name == "setiterations" || name == "iterations")
     {

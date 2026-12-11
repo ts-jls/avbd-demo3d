@@ -101,8 +101,15 @@ bool Manifold::initialize()
 {
     // Compute friction
     friction = sqrtf(bodyA->friction * bodyB->friction);
-    if (bodyA->shape.type == RIGID_SHAPE_SPHERE || bodyB->shape.type == RIGID_SHAPE_SPHERE)
+    bool sphereContact = bodyA->shape.type == RIGID_SHAPE_SPHERE || bodyB->shape.type == RIGID_SHAPE_SPHERE;
+    if (sphereContact && !solver->sphereContactFriction)
         friction = 0.0f;
+    // Sphere contacts with friction carry their tangential stiffness from
+    // frame to frame but not the friction force. Stiffness can only resist
+    // this step's sliding. A remembered force keeps pushing after a hard
+    // impact has changed the motion, and with contact forces hundreds of
+    // times a light sphere's weight that throws it out of the pile.
+    bool carryFriction = sphereContact && solver->sphereContactFriction;
 
     // Compute new contacts
     Contact newContacts[8] = {0};
@@ -138,7 +145,13 @@ bool Manifold::initialize()
                     newContacts[i].rA = newRA;
                     newContacts[i].rB = newRB;
                 }
-                if (refreshContactLocations)
+                if (carryFriction)
+                {
+                    newContacts[i].lambda[1] = 0.0f;
+                    newContacts[i].lambda[2] = 0.0f;
+                    newContacts[i].stick = false;
+                }
+                else if (refreshContactLocations)
                 {
                     newContacts[i].lambda[1] = 0.0f;
                     newContacts[i].lambda[2] = 0.0f;
@@ -207,6 +220,17 @@ void Manifold::updatePrimal(Rigid *body, float alpha, float3x3 &lhsLin, float3x3
         {
             F[1] *= bounds / frictionScale;
             F[2] *= bounds / frictionScale;
+
+            // A sliding contact's friction force is capped at the cone, so
+            // its stiffness is the capped force over the same displacement.
+            // Stamping the full penalty would resist the very motion that the
+            // capped force is meant to produce, and kinetic friction all but
+            // vanishes once the penalty has grown. PENALTY_MIN stays as the
+            // floor it has always been.
+            float slide = bounds / frictionScale;
+            K = diagonal(contacts[i].penalty.x,
+                         max(contacts[i].penalty.y * slide, min(contacts[i].penalty.y, PENALTY_MIN)),
+                         max(contacts[i].penalty.z * slide, min(contacts[i].penalty.z, PENALTY_MIN)));
         }
 
         // Choose jacobian depending on input body

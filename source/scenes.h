@@ -56,6 +56,43 @@ static void sceneStaticFriction(Solver *solver)
     }
 }
 
+// A flat ramp hinged along its low edge. The viewer's "Ramp" slider (bridge
+// command "rampAngle", degrees) lifts the far edge. The ramp has friction 1,
+// so each box's pair coefficient with it is sqrt(box friction) and the box
+// should start to slide when tan(angle) passes that coefficient.
+static const int FRICTION_TILT_BOX_COUNT = 5;
+static const float frictionTiltPairFriction[FRICTION_TILT_BOX_COUNT] = {0.2f, 0.4f, 0.6f, 0.8f, 1.0f};
+
+static void sceneFrictionTiltRamp(Solver *solver)
+{
+    solver->clear();
+    new Rigid(solver, {200, 200, 1}, 0.0f, 0.5f, {0, 0, 0});
+
+    const float3 rampSize = {24.0f, 14.0f, 0.5f};
+    const float halfLength = rampSize.x * 0.5f;
+    const float halfWidth = rampSize.y * 0.5f;
+    const float3 pivot = {-halfLength, 0.0f, 2.0f};
+    Rigid *ramp = new Rigid(solver, rampSize, 1.0f, 1.0f, pivot + float3{halfLength, 0, 0});
+
+    new Joint(solver, 0, ramp, pivot + float3{0, -halfWidth, 0}, {-halfLength, -halfWidth, 0});
+    new Joint(solver, 0, ramp, pivot + float3{0, halfWidth, 0}, {-halfLength, halfWidth, 0});
+    solver->tilt.lift = new Joint(solver, 0, ramp, pivot + float3{rampSize.x, 0, 0}, {halfLength, 0, 0});
+    solver->tilt.pivot = pivot;
+    solver->tilt.radius = rampSize.x;
+    solver->tilt.maxAngle = rad(60.0f);
+    solver->tilt.rate = rad(8.0f);
+    solver->tilt.accel = rad(4.0f);
+
+    const float3 boxSize = {1.5f, 1.5f, 0.5f};
+    for (int i = 0; i < FRICTION_TILT_BOX_COUNT; i++)
+    {
+        float mu = frictionTiltPairFriction[i];
+        float y = (i - (FRICTION_TILT_BOX_COUNT - 1) * 0.5f) * 2.5f;
+        float3 pos = ramp->positionLin + float3{halfLength - 3.0f, y, (rampSize.z + boxSize.z) * 0.5f};
+        new Rigid(solver, boxSize, 1.0f, mu * mu, pos);
+    }
+}
+
 static void scenePyramid(Solver *solver)
 {
     const int SIZE = 16;
@@ -181,6 +218,31 @@ static void sceneSphereRamp(Solver *solver)
         float friction = 0.1f + i * 0.2f;
         float3 pos = ramp->positionLin + rampTangent * (-12.0f + i * 1.4f) + float3{0, -3.5f + i, 0} + rampNormal * (0.5f + radius + 0.02f);
         Rigid::makeSphere(solver, radius, 1.0f, friction, pos);
+    }
+}
+
+// Friction check with a known answer: a 45 degree ramp with friction 1, so
+// the pair coefficient is sqrt(sphere friction). Below (2/7)tan(45) = 0.286
+// a sphere slides while spinning up; above it, it rolls without slipping.
+static void sceneSphereFrictionRamp(Solver *solver)
+{
+    solver->clear();
+    solver->sphereRollingResistance = 0.0f; // the closed-form answers assume none
+    new Rigid(solver, {1000, 1000, 1}, 0.0f, 0.5f, {0, 0, 0});
+
+    const float angle = rad(45.0f);
+    Rigid *ramp = new Rigid(solver, {36, 20, 1}, 0.0f, 1.0f, {0, 0, 14});
+    ramp->positionAng = {0, sinf(angle * 0.5f), 0, cosf(angle * 0.5f)};
+
+    float3 rampTangent = normalize(rotate(ramp->positionAng, float3{1, 0, 0}));
+    float3 rampNormal = normalize(rotate(ramp->positionAng, float3{0, 0, 1}));
+    const float radius = 0.5f;
+    const float pairFriction[5] = {0.0f, 0.1f, 0.2f, 0.5f, 0.9f};
+
+    for (int i = 0; i < 5; i++)
+    {
+        float3 pos = ramp->positionLin + rampTangent * -12.0f + float3{0, -6.0f + i * 3.0f, 0} + rampNormal * (0.5f + radius);
+        Rigid::makeSphere(solver, radius, 1.0f, pairFriction[i] * pairFriction[i], pos);
     }
 }
 
@@ -1165,6 +1227,7 @@ static void (*scenes[])(Solver *) = {
     sceneGround,
     sceneDynamicFriction,
     sceneStaticFriction,
+    sceneFrictionTiltRamp,
     scenePyramid,
     sceneRope,
     sceneHeavyRope,
@@ -1174,6 +1237,7 @@ static void (*scenes[])(Solver *) = {
     sceneStackRatio,
     sceneSphereStack,
     sceneSphereRamp,
+    sceneSphereFrictionRamp,
     sceneCapsuleStack,
     sceneCapsuleRamp,
     sceneCylinderStack,
@@ -1215,6 +1279,7 @@ static const char *sceneNames[] = {
     "Ground",
     "Dynamic Friction",
     "Static Friction",
+    "Friction Tilt Ramp",
     "Pyramid",
     "Rope",
     "Heavy Rope",
@@ -1224,6 +1289,7 @@ static const char *sceneNames[] = {
     "Stack Ratio",
     "Sphere Stack",
     "Sphere Ramp",
+    "Sphere Friction Ramp",
     "Capsule Stack",
     "Capsule Ramp",
     "Cylinder Stack",
@@ -1260,4 +1326,4 @@ static const char *sceneNames[] = {
     "Bridge",
     "Breakable"};
 
-static const int sceneCount = 48;
+static const int sceneCount = 50;

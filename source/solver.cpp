@@ -625,7 +625,7 @@ void broadphaseExternalPairs(Solver *solver)
     solver->stats.spatialHashCandidateMs = elapsedMs(candidateBegin, Clock::now());
 }
 
-void applySphereRollingFriction(Manifold *manifold)
+void applySphereRollingFriction(Solver &solver, Manifold *manifold)
 {
     Rigid *sphere = 0;
     Rigid *other = 0;
@@ -646,6 +646,12 @@ void applySphereRollingFriction(Manifold *manifold)
     float materialFriction = sqrtf(sphere->friction * other->friction);
     if (materialFriction <= 0.0f)
         return;
+
+    if (solver.sphereContactFriction)
+    {
+        solver.applySphereRollingResistance(sphere);
+        return;
+    }
 
     float blend = clamp(materialFriction * 0.08f, 0.0f, 0.18f);
     for (int i = 0; i < manifold->numContacts; ++i)
@@ -674,7 +680,7 @@ std::unique_ptr<PhysicsBackend> makeCpuReferencePhysicsBackend()
 }
 
 Solver::Solver()
-    : bodies(0), forces(0), physicsBackend(makeCpuReferencePhysicsBackend()), useExternalBroadphasePairs(false), useExternalManifoldContacts(false), broadphaseMode(BROADPHASE_UNIFORM_GRID), spatialHashCellSize(SPATIAL_HASH_CELL_SIZE), skipIgnoreCollisionSolverWork(false), skipJointSolverWork(false), skipIgnoreCollisionInitializationWork(false), skipJointInitializationWork(false), deepProfiling(false), stats{}, spherePairSink(0)
+    : bodies(0), forces(0), physicsBackend(makeCpuReferencePhysicsBackend()), useExternalBroadphasePairs(false), useExternalManifoldContacts(false), broadphaseMode(BROADPHASE_UNIFORM_GRID), spatialHashCellSize(SPATIAL_HASH_CELL_SIZE), skipIgnoreCollisionSolverWork(false), skipJointSolverWork(false), sphereContactFriction(true), sphereRollingResistance(DEFAULT_SPHERE_ROLLING_RESISTANCE), skipIgnoreCollisionInitializationWork(false), skipJointInitializationWork(false), deepProfiling(false), stats{}, spherePairSink(0)
 {
     defaultParams();
 }
@@ -895,8 +901,56 @@ Rigid *Solver::pick(float3 origin, float3 dir, float3 &local)
     return bestBody;
 }
 
+// Rolling resistance for a sphere touching a static body, used when sphere
+// contacts have real friction. A constant torque coefficient * weight * radius
+// opposes the spin, so a rolling sphere slows steadily and comes to rest.
+void Solver::applySphereRollingResistance(Rigid *sphere) const
+{
+    float spin = length(sphere->velocityAng);
+    if (spin <= 0.0f || sphereRollingResistance <= 0.0f || sphere->shape.radius <= 0.0f)
+        return;
+    // torque / inertia with inertia = 2/5 m r^2 and weight = m |g|
+    float drop = sphereRollingResistance * fabsf(gravity) * 2.5f / sphere->shape.radius * dt;
+    sphere->velocityAng = sphere->velocityAng * (drop >= spin ? 0.0f : 1.0f - drop / spin);
+}
+
+bool Solver::setTiltTargetDegrees(float degrees)
+{
+    if (!tilt.lift || !std::isfinite(degrees))
+        return false;
+    tilt.target = clamp(rad(degrees), 0.0f, tilt.maxAngle);
+    return true;
+}
+
+// Moves the lift anchor toward the commanded angle with bounded speed and
+// acceleration. The far edge of a long surface moves fast, and a surface that
+// starts or stops abruptly throws whatever rests on it into the air.
+void Solver::advanceTilt()
+{
+    if (!tilt.lift)
+        return;
+    float error = tilt.target - tilt.angle;
+    // Fastest speed from which the surface can still stop at the target.
+    float stoppable = sqrtf(2.0f * tilt.accel * fabsf(error));
+    float wanted = (error < 0.0f ? -1.0f : 1.0f) * min(tilt.rate, stoppable);
+    float maxChange = tilt.accel * dt;
+    tilt.velocity += clamp(wanted - tilt.velocity, -maxChange, maxChange);
+    float step = tilt.velocity * dt;
+    if (fabsf(step) >= fabsf(error) && step * error >= 0.0f)
+    {
+        step = error;
+        tilt.velocity = 0.0f;
+    }
+    tilt.angle += step;
+    float3 anchor = tilt.pivot + float3{cosf(tilt.angle), 0.0f, sinf(tilt.angle)} * tilt.radius;
+    tilt.lift->anchorStep = anchor - tilt.lift->rA;
+    tilt.lift->rA = anchor;
+}
+
 void Solver::clear()
 {
+    sphereRollingResistance = DEFAULT_SPHERE_ROLLING_RESISTANCE;
+    tilt = TiltControl{};
     while (forces)
         delete forces;
 
@@ -1237,7 +1291,7 @@ void Solver::iteratePrimalDualCpu()
                 stats.bodySolveCount++;
             }
             body->positionLin = body->positionLin + dxLin;
-            body->positionAng = body->positionAng + dxAng;
+            body->positionAng = addRotationBounded(body->positionAng, dxAng, body->initialAng);
         }
         stats.primalSolveMs += elapsedMs(phaseBegin, Clock::now());
 
@@ -1283,13 +1337,19 @@ void Solver::finishStep()
         {
             body->velocityLin = (body->positionLin - body->initialLin) / dt;
             body->velocityAng = (body->positionAng - body->initialAng) / dt;
+            // Past half a turn per step a rotation reads as the shorter turn
+            // the other way, so hold spin to a quarter turn per step.
+            float maxSpin = 1.5f / dt;
+            float spinSq = lengthSq(body->velocityAng);
+            if (spinSq > maxSpin * maxSpin)
+                body->velocityAng = body->velocityAng * (maxSpin / sqrtf(spinSq));
         }
     }
 
     for (Force *force = forces; force != 0; force = force->next)
     {
         if (force->type == SIM_CONSTRAINT_MANIFOLD)
-            applySphereRollingFriction((Manifold *)force);
+            applySphereRollingFriction(*this, (Manifold *)force);
     }
     stats.velocityUpdateMs = elapsedMs(phaseBegin, Clock::now());
     Clock::time_point syncBegin = Clock::now();

@@ -148,6 +148,55 @@ machine (`localhost`, `127.0.0.1`, `[::1]`) and from clients that send no
 serve the viewer from somewhere else. While the simulation is paused, snapshots
 are sent only when a command changes the world or a new client connects.
 
+## Sphere friction
+
+Contacts that involve a sphere use Coulomb friction with coefficient
+`sqrt(frictionA * frictionB)`, the same as box contacts. Imported meshes are
+lattices of spheres, so this is also what gives them grip. Check the model
+against closed-form sliding and rolling answers on a 45 degree ramp:
+
+```powershell
+cd C:\code\avbd-demo3d\viewer
+npm run check:sphere-friction
+npm run check:sphere-friction:cpu
+```
+
+Things to know:
+
+- A sphere on a static body also gets rolling resistance, a torque of
+  `sphereRollingResistance * weight * radius` (default 0.02), so rolling
+  spheres slow down and stop. The "Sphere Friction Ramp" scene sets it to zero.
+- A body turns at most 1.5 rad per step (90 rad/s at 60 Hz). A sphere of
+  radius r therefore rolls without slipping only up to `90 * r` m/s; faster
+  than that it slides and friction slows it down.
+- `--frictionless-spheres` on the server restores the old model (frictionless
+  sphere contacts plus a post-step rolling blend) for comparison.
+
+## Friction tilt ramp
+
+The "Friction Tilt Ramp" scene is a flat ramp hinged along its low edge with
+five boxes on it. Their friction coefficients against the ramp are 0.2, 0.4,
+0.6, 0.8 and 1.0 (lowest y to highest), so they should start to slide at 11.3,
+21.8, 31.0, 38.7 and 45 degrees. Load it in the viewer and a "Ramp" slider
+appears; the readout shows the angle and `tan(angle)`, the coefficient below
+which a box must slide. The same control is the bridge command
+`{"type":"command","command":"rampAngle","value":<degrees>}`, accepted from 0
+to 60.
+
+The lift speeds up and slows down gently (at most 8 degrees per second, 4
+degrees per second squared). The far edge of the ramp is 24 m from the hinge,
+and a ramp that stops abruptly throws the boxes off it.
+
+The check raises the ramp to 8, 17, 27 and 35 degrees and compares each box
+with theory: held boxes must not creep, sliding boxes must accelerate at
+`g (sin - mu cos)`:
+
+```powershell
+cd C:\code\avbd-demo3d\viewer
+npm run check:tilt-ramp
+npm run check:tilt-ramp:cpu
+```
+
 Validate that the GPU headless launcher starts and emits binary snapshots:
 
 ```powershell

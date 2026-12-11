@@ -67,6 +67,20 @@ body,
   max-width: min(760px, calc(100vw - 28px));
 }
 
+#ramp-controls:not([hidden]) {
+  display: inline-flex;
+  gap: 10px;
+  align-items: center;
+}
+
+#ramp-angle {
+  width: 200px;
+}
+
+#ramp-readout {
+  min-width: 15em;
+}
+
 .title {
   margin-bottom: 8px;
   font-weight: 700;

@@ -12,6 +12,9 @@ const nativeLoadButton = document.getElementById("native-load");
 const nativePauseButton = document.getElementById("native-pause");
 const nativeStepButton = document.getElementById("native-step");
 const nativeResetButton = document.getElementById("native-reset");
+const rampControls = document.getElementById("ramp-controls");
+const rampAngleInput = document.getElementById("ramp-angle");
+const rampReadout = document.getElementById("ramp-readout");
 const debugToggleButton = document.getElementById("debug-toggle");
 const debugPanel = document.getElementById("debug-panel");
 const debugMetrics = document.getElementById("debug-metrics");
@@ -34,6 +37,36 @@ const hud = {
   interaction: document.getElementById("interaction-status"),
   bridgeUrl: document.getElementById("bridge-url"),
 };
+
+// The tilt ramp scene: the slider commands the ramp angle, and the readout
+// gives tan(angle), the friction coefficient below which a box must slide.
+const TILT_RAMP_SCENE = "Friction Tilt Ramp";
+let rampScene = null;
+
+function updateRampReadout() {
+  const degrees = Number(rampAngleInput.value);
+  const slip = Math.tan((degrees * Math.PI) / 180);
+  rampReadout.textContent = `${degrees.toFixed(1)}\u00b0  slides if \u03bc < ${slip.toFixed(2)}`;
+}
+
+function resetRampControl() {
+  rampAngleInput.value = "0";
+  updateRampReadout();
+}
+
+function syncRampControls(sceneName) {
+  if (sceneName === rampScene) {
+    return;
+  }
+  rampScene = sceneName;
+  rampControls.hidden = sceneName !== TILT_RAMP_SCENE;
+  resetRampControl();
+}
+
+rampAngleInput.addEventListener("input", () => {
+  updateRampReadout();
+  sendCommand("rampAngle", Number(rampAngleInput.value));
+});
 
 const pageUrl = new URL(window.location.href);
 const bridgeUrl = pageUrl.searchParams.get("ws") ?? "ws://127.0.0.1:8765";
@@ -1121,6 +1154,7 @@ function applySnapshot(snapshot, snapshotBytes = 0) {
   lastShapeCounts = groupCache.shapeCounts;
   frameSnapshot(snapshot, bodies);
   hud.scene.textContent = snapshot.scene ?? "Unknown";
+  syncRampControls(snapshot.scene ?? null);
   hud.frame.textContent = String(snapshot.frame ?? 0);
   hud.bodies.textContent = String(bodies.length);
   hud.batches.textContent = String(batches.size);
@@ -1644,6 +1678,7 @@ function beginBrowserDrag(event) {
 
 nativeLoadButton.addEventListener("click", () => {
   endBrowserDrag();
+  resetRampControl();
   sendCommand("scene", nativeSceneSelect.value);
   applyNativeBackendSelection();
 });
@@ -1664,6 +1699,7 @@ nativeStepButton.addEventListener("click", () => {
 
 nativeResetButton.addEventListener("click", () => {
   endBrowserDrag();
+  resetRampControl();
   sendCommand("reset", true);
 });
 debugToggleButton.addEventListener("click", () => {
