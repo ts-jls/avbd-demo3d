@@ -1059,9 +1059,14 @@ bool ViewerBridge::start(uint16_t port)
         return true;
     setStatusText("Viewer bridge starting");
     running = true;
+    startState = 0;
     serverThread = std::thread(&ViewerBridge::serverLoop, this, port);
     senderThread = std::thread(&ViewerBridge::senderLoop, this);
-    return true;
+    // Wait for the listener so the caller learns about a port conflict
+    // instead of running with a bridge nobody can reach.
+    for (int i = 0; i < 3000 && startState == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return startState == 1;
 #else
     (void)port;
     return false;
@@ -1365,6 +1370,7 @@ void ViewerBridge::serverLoop(uint16_t port)
     {
         running = false;
         setStatusText("Viewer bridge failed: WSAStartup");
+        startState = 2;
         return;
     }
     winsockStarted = true;
@@ -1375,11 +1381,14 @@ void ViewerBridge::serverLoop(uint16_t port)
     {
         running = false;
         setStatusText("Viewer bridge failed: socket");
+        startState = 2;
         return;
     }
 
-    BOOL reuse = TRUE;
-    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));
+    // Not SO_REUSEADDR: on Windows that lets a second server bind the same
+    // port, and viewers then reach whichever process the OS happens to pick.
+    BOOL exclusive = TRUE;
+    setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&exclusive, sizeof(exclusive));
 
     sockaddr_in address = {};
     address.sin_family = AF_INET;
@@ -1390,7 +1399,10 @@ void ViewerBridge::serverLoop(uint16_t port)
         closesocket(listener);
         listenSocket = (uintptr_t)INVALID_SOCKET;
         running = false;
-        setStatusText("Viewer bridge failed: bind 127.0.0.1:8765");
+        char text[96];
+        snprintf(text, sizeof(text), "Viewer bridge failed: 127.0.0.1:%u is already in use", (unsigned)port);
+        setStatusText(text);
+        startState = 2;
         return;
     }
 
@@ -1400,13 +1412,19 @@ void ViewerBridge::serverLoop(uint16_t port)
         listenSocket = (uintptr_t)INVALID_SOCKET;
         running = false;
         setStatusText("Viewer bridge failed: listen");
+        startState = 2;
         return;
     }
 
     u_long nonBlocking = 1;
     ioctlsocket(listener, FIONBIO, &nonBlocking);
 
-    setStatusText("Viewer bridge listening on ws://127.0.0.1:8765");
+    {
+        char text[96];
+        snprintf(text, sizeof(text), "Viewer bridge listening on ws://127.0.0.1:%u", (unsigned)port);
+        setStatusText(text);
+    }
+    startState = 1;
 
     // This thread is the only one that adds, removes or closes client
     // sockets, so it can read from them without holding clientsMutex; the

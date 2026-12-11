@@ -101,6 +101,7 @@ struct ViewerBridge
 
     std::atomic<bool> running;
     std::atomic<int> clientCount;
+    std::atomic<int> startState{0}; // 0 starting, 1 listening, 2 failed
     uintptr_t listenSocket;
     bool winsockStarted;
     std::thread serverThread;

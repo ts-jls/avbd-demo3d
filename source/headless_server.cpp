@@ -628,8 +628,8 @@ int runBenchmark(const char *scene, int frames, int warmupFrames, bool resetAfte
         host.solver().gravity = gravityOverride;
     host.solver().world.syncFromLegacy(host.solver());
     ViewerBridge bridge;
-    if (!noStream)
-        bridge.start(port);
+    if (!noStream && !bridge.start(port))
+        std::fprintf(stderr, "%s; benchmarking without the bridge\n", bridge.statusText());
 
     RunningStat frameMs;
     RunningStat physicsMs;
@@ -998,8 +998,14 @@ int main(int argc, char **argv)
         host.solver().gravity = gravityOverride;
 
     ViewerBridge bridge;
-    if (!noStream)
-        bridge.start(port);
+    if (!noStream && !bridge.start(port))
+    {
+        // Simulating with no way for a viewer to connect is never what was
+        // asked for; the usual cause is another server already on the port.
+        std::fprintf(stderr, "%s\nUse --port <n> to pick another port, or --no-stream to run without the bridge.\n", bridge.statusText());
+        bridge.stop();
+        return 1;
+    }
 
     std::printf("AVBD headless server\n");
     std::printf("Scene: %s\n", host.currentSceneName());
@@ -1023,8 +1029,15 @@ int main(int argc, char **argv)
 #ifdef _WIN32
     // The default 15.6 ms scheduler quantum makes sleep_until overshoot a
     // 16.7 ms tick by up to a whole quantum.
-    HANDLE tickTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+    // --coarse-timer keeps the old sleep_until path for comparison.
+    HANDLE tickTimer = hasFlag(argc, argv, "--coarse-timer")
+                           ? nullptr
+                           : CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
 #endif
+    // How late each tick woke relative to its deadline, per metrics interval.
+    double tickLateSumMs = 0.0;
+    double tickLateMaxMs = 0.0;
+    int tickLateCount = 0;
 
     while (running)
     {
@@ -1066,7 +1079,7 @@ int main(int argc, char **argv)
             if (elapsed >= metricsInterval)
             {
                 ViewerBridgeStats bridgeStats = bridge.statsSnapshot();
-                std::printf("Metrics: scene=\"%s\" physics=%.2fms simWorld=%.2fms serialize=%.2fms send=%.2fms snapshot=%.1fKB clients=%d overruns=%d\n",
+                std::printf("Metrics: scene=\"%s\" physics=%.2fms simWorld=%.2fms serialize=%.2fms send=%.2fms snapshot=%.1fKB clients=%d overruns=%d tickLateAvg=%.2fms tickLateMax=%.2fms\n",
                             host.currentSceneName(),
                             host.lastPhysicsMs(),
                             host.solver().stats.simWorldSyncMs,
@@ -1074,7 +1087,12 @@ int main(int argc, char **argv)
                             bridgeStats.lastSendMs,
                             (double)bridgeStats.lastSnapshotBytes / 1024.0,
                             bridgeStats.clients,
-                            tickOverruns);
+                            tickOverruns,
+                            tickLateCount > 0 ? tickLateSumMs / tickLateCount : 0.0,
+                            tickLateMaxMs);
+                tickLateSumMs = 0.0;
+                tickLateMaxMs = 0.0;
+                tickLateCount = 0;
                 lastMetricsPrint = now;
             }
         }
@@ -1095,6 +1113,13 @@ int main(int argc, char **argv)
         else
 #endif
         std::this_thread::sleep_until(nextTick);
+        {
+            double lateMs = std::chrono::duration<double, std::milli>(Clock::now() - nextTick).count();
+            tickLateSumMs += lateMs;
+            if (lateMs > tickLateMaxMs)
+                tickLateMaxMs = lateMs;
+            tickLateCount++;
+        }
         if (Clock::now() > nextTick + std::chrono::milliseconds(250))
         {
             tickOverruns++;
