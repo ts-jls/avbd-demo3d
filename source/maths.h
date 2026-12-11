@@ -268,7 +268,9 @@ inline quat operator+(quat a, quat b)
 
 inline float3 operator-(quat a, quat b)
 {
-    return (a * inverse(b)).vec() * 2.0f;
+    // q and -q are the same rotation; the sign of w picks the shortest arc.
+    quat d = a * inverse(b);
+    return d.vec() * (d.w < 0.0f ? -2.0f : 2.0f);
 }
 
 inline quat operator+(quat a, float3 b)

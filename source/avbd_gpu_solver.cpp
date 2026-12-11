@@ -306,8 +306,10 @@ fn qrot(q : vec4<f32>, v : vec3<f32>) -> vec3<f32> {
 }
 
 // maths.h operator-(quat, quat): 2 * vec(a * inverse(b)); quats stay unit.
+// q and -q are the same rotation, so the sign of w picks the shortest arc.
 fn qsub(a : vec4<f32>, b : vec4<f32>) -> vec3<f32> {
-    return qmul(a, qconj(b)).xyz * 2.0;
+    let q = qmul(a, qconj(b));
+    return q.xyz * select(2.0, -2.0, q.w < 0.0);
 }
 
 // maths.h operator+(quat, float3): normalize(a + quat(b,0)*a*0.5)
