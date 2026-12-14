@@ -109,7 +109,7 @@ bool &SimulationHost::pausedRef()
 void SimulationHost::stepFrame()
 {
     auto begin = std::chrono::high_resolution_clock::now();
-    solverInstance.advanceTilt();
+    solverInstance.advanceControls();
     solverInstance.step();
     auto end = std::chrono::high_resolution_clock::now();
     lastStepMs = elapsedMs(begin, end);
@@ -197,6 +197,34 @@ bool SimulationHost::applyCommand(const SimulationCommand &command)
         if (!command.hasNumber)
             return false;
         return solverInstance.setTiltTargetDegrees((float)command.numberValue);
+    }
+    if (name == "setbeltspeed" || name == "beltspeed")
+    {
+        // Metres per second; only scenes with a belt accept it.
+        if (!command.hasNumber)
+            return false;
+        return solverInstance.setBeltSpeed((float)command.numberValue);
+    }
+    if (name == "setvibrationamplitude" || name == "vibrationamplitude")
+    {
+        // Metres; only scenes with a vibrating pan accept it.
+        if (!command.hasNumber)
+            return false;
+        return solverInstance.setVibrationAmplitude((float)command.numberValue);
+    }
+    if (name == "setvibrationfrequency" || name == "vibrationfrequency")
+    {
+        // Hertz; only scenes with a vibrating pan accept it.
+        if (!command.hasNumber)
+            return false;
+        return solverInstance.setVibrationFrequency((float)command.numberValue);
+    }
+    if (name == "setsurfacefriction" || name == "surfacefriction")
+    {
+        // Friction coefficient between the scene's surface and its objects.
+        if (!command.hasNumber)
+            return false;
+        return solverInstance.setSurfaceFriction((float)command.numberValue);
     }
     if (name == "setiterations" || name == "iterations")
     {

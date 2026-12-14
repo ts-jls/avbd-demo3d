@@ -197,6 +197,85 @@ npm run check:tilt-ramp
 npm run check:tilt-ramp:cpu
 ```
 
+## Moving surfaces: conveyor belt and vibrating pan
+
+Two things let a surface move under what rests on it.
+
+- **Surface velocity** (`Rigid::surfaceVelocity`, body-local): the body stays
+  put and its surface runs, which is a conveyor belt. Contacts treat it as
+  tangential travel of the surface each step; the normal part is ignored.
+- **Driven static bodies**: a body with zero mass and a non-zero velocity moves
+  exactly as told, and its contacts see that motion. This is the vibrating pan.
+
+The "Conveyor Belt" scene is a level belt with side rails and a pile of mixed
+boxes, cylinders and spheres. The "Vibratory Pan" scene is a walled pan that
+shakes along a line tilted 25 degrees up from the direction of travel, the way
+a vibratory feeder does. Loading either in the viewer adds sliders, which are
+these bridge commands:
+
+| Slider | Command | Value |
+| --- | --- | --- |
+| Belt | `beltSpeed` | metres per second, -4 to 4 |
+| Shake | `vibrationFrequency` | hertz, 0 to 8 |
+| Stroke | `vibrationAmplitude` | metres, 0 to 0.05 (the slider is in millimetres) |
+| Friction | `surfaceFriction` | coefficient between the surface and the objects, 0 and up |
+
+A command a scene has no use for is rejected. `surfaceFriction` changes the
+belt or the pan floor only; friction between the objects themselves, and
+against the rails and walls, stays as the scene set it.
+
+At 60 steps per second a stroke is sampled 60 / frequency times per cycle, so
+the 8 Hz limit leaves 7.5 samples per cycle. Simulating a real feeder's 25 to
+60 Hz needs a smaller timestep (`dt` command) in proportion.
+
+The check uses "Moving Surface Check", a belt and a pan that each carry five
+boxes with friction 0.2 to 1.0. It starts the belt and checks that every box
+speeds up at `mu g` and then rides at belt speed; then it starts the pan and
+checks the stroke and frequency, and that every box travels as far in six
+seconds as a one-dimensional Coulomb model driven by the pan's recorded motion:
+
+```powershell
+cd C:\code\avbd-demo3d\viewer
+npm run check:moving-surface
+npm run check:moving-surface:cpu
+```
+
+## Cylinders and piles at rest
+
+A cylinder touches other bodies with its real surface: two flat ends, a curved
+side and the two rims between them.
+
+- Flat end on a box face, a floor or another flat end: up to four points,
+  fixed on the cylinder for as long as the whole end stays in contact, and
+  held by friction the way a box face is.
+- Side on a face: the two ends of the line of contact. Rim on a face: the
+  lowest rim point.
+- Against a sphere: the nearest point of the cylinder, so a sphere rests on a
+  flat end and rolls off a rim.
+- Edges, rims and sides meeting each other: one point along the direction of
+  least overlap, or two where two straight features lie side by side.
+
+Side and rim contacts are rolling contacts. They take a new contact point each
+step, and rolling resistance (`sphereRollingResistance`, shared with spheres)
+slows a cylinder that rolls on its side or rocks on a rim, and a sphere
+turning against a box or a cylinder. Two spheres touching each other have none.
+
+`Pile Settle Check` drops a mixed pile of 196 boxes, cylinders and spheres into
+a bin and stands a row of cylinders beside it in resting poses: standing,
+lying, stacked on centre and off centre, carrying a sphere or a box on a flat
+end, and standing or lying on a box. The check passes when, 40 seconds in, the
+typical pile body moves less than 5 mm in 4 seconds, no more than 12 pile
+bodies move more than 50 mm, and every fixture is still where it was placed:
+
+```powershell
+cd C:\code\avbd-demo3d\viewer
+npm run check:pile-settle
+npm run check:pile-settle:cpu
+```
+
+A deep pile is not perfectly still: a few bodies that lean on a single point
+keep shifting by about a centimetre a second for a minute or more.
+
 Validate that the GPU headless launcher starts and emits binary snapshots:
 
 ```powershell

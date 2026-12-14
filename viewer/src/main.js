@@ -12,9 +12,7 @@ const nativeLoadButton = document.getElementById("native-load");
 const nativePauseButton = document.getElementById("native-pause");
 const nativeStepButton = document.getElementById("native-step");
 const nativeResetButton = document.getElementById("native-reset");
-const rampControls = document.getElementById("ramp-controls");
-const rampAngleInput = document.getElementById("ramp-angle");
-const rampReadout = document.getElementById("ramp-readout");
+const sceneControls = document.getElementById("scene-controls");
 const debugToggleButton = document.getElementById("debug-toggle");
 const debugPanel = document.getElementById("debug-panel");
 const debugMetrics = document.getElementById("debug-metrics");
@@ -38,35 +36,116 @@ const hud = {
   bridgeUrl: document.getElementById("bridge-url"),
 };
 
-// The tilt ramp scene: the slider commands the ramp angle, and the readout
-// gives tan(angle), the friction coefficient below which a box must slide.
-const TILT_RAMP_SCENE = "Friction Tilt Ramp";
-let rampScene = null;
+// Sliders that belong to one scene. Each sends a bridge command as it moves
+// and goes back to the scene's starting value when the scene is loaded or
+// reset. `scale` converts the slider's unit to the command's.
+const frictionControl = {
+  id: "surface-friction",
+  label: "Friction",
+  command: "surfaceFriction",
+  min: 0,
+  max: 1.5,
+  step: 0.05,
+  value: 0.6,
+  text: (mu) => `\u03bc ${mu.toFixed(2)}`,
+};
+const beltControl = (value) => ({
+  id: "belt-speed",
+  label: "Belt",
+  command: "beltSpeed",
+  min: -4,
+  max: 4,
+  step: 0.1,
+  value,
+  text: (speed) => `${speed.toFixed(1)} m/s`,
+});
+const panControls = (frequency, millimetres) => [
+  {
+    id: "pan-frequency",
+    label: "Shake",
+    command: "vibrationFrequency",
+    min: 0,
+    max: 8,
+    step: 0.1,
+    value: frequency,
+    text: (hertz) => `${hertz.toFixed(1)} Hz`,
+  },
+  {
+    id: "pan-amplitude",
+    label: "Stroke",
+    command: "vibrationAmplitude",
+    min: 0,
+    max: 50,
+    step: 1,
+    value: millimetres,
+    scale: 0.001,
+    text: (mm) => `\u00b1${mm.toFixed(0)} mm`,
+  },
+];
+const SCENE_CONTROLS = {
+  "Friction Tilt Ramp": [
+    {
+      id: "ramp-angle",
+      label: "Ramp",
+      command: "rampAngle",
+      min: 0,
+      max: 60,
+      step: 0.5,
+      value: 0,
+      // tan(angle) is the friction coefficient below which a box must slide.
+      text: (degrees) =>
+        `${degrees.toFixed(1)}\u00b0  slides if \u03bc < ${Math.tan((degrees * Math.PI) / 180).toFixed(2)}`,
+    },
+  ],
+  "Conveyor Belt": [beltControl(1.5), frictionControl],
+  "Vibratory Pan": [...panControls(5, 20), frictionControl],
+  "Moving Surface Check": [beltControl(0), ...panControls(4, 0)],
+};
+let controlsScene = null;
+let activeControls = [];
 
-function updateRampReadout() {
-  const degrees = Number(rampAngleInput.value);
-  const slip = Math.tan((degrees * Math.PI) / 180);
-  rampReadout.textContent = `${degrees.toFixed(1)}\u00b0  slides if \u03bc < ${slip.toFixed(2)}`;
+function resetSceneControls() {
+  for (const { control, input, readout } of activeControls) {
+    input.value = String(control.value);
+    readout.textContent = control.text(control.value);
+  }
 }
 
-function resetRampControl() {
-  rampAngleInput.value = "0";
-  updateRampReadout();
-}
-
-function syncRampControls(sceneName) {
-  if (sceneName === rampScene) {
+function syncSceneControls(sceneName) {
+  if (sceneName === controlsScene) {
     return;
   }
-  rampScene = sceneName;
-  rampControls.hidden = sceneName !== TILT_RAMP_SCENE;
-  resetRampControl();
+  controlsScene = sceneName;
+  const controls = SCENE_CONTROLS[sceneName] ?? [];
+  sceneControls.replaceChildren();
+  activeControls = controls.map((control) => {
+    const label = document.createElement("label");
+    label.htmlFor = control.id;
+    label.textContent = control.label;
+    const input = document.createElement("input");
+    input.type = "range";
+    input.id = control.id;
+    input.dataset.testid = control.id;
+    input.min = String(control.min);
+    input.max = String(control.max);
+    input.step = String(control.step);
+    const readout = document.createElement("strong");
+    readout.id = `${control.id}-readout`;
+    readout.dataset.testid = readout.id;
+    input.addEventListener("input", () => {
+      const value = Number(input.value);
+      readout.textContent = control.text(value);
+      sendCommand(control.command, value * (control.scale ?? 1));
+    });
+    const group = document.createElement("span");
+    group.className = "scene-control";
+    group.append(label, input, readout);
+    sceneControls.append(group);
+    return { control, input, readout };
+  });
+  sceneControls.hidden = controls.length === 0;
+  resetSceneControls();
 }
-
-rampAngleInput.addEventListener("input", () => {
-  updateRampReadout();
-  sendCommand("rampAngle", Number(rampAngleInput.value));
-});
 
 const pageUrl = new URL(window.location.href);
 const bridgeUrl = pageUrl.searchParams.get("ws") ?? "ws://127.0.0.1:8765";
@@ -1154,7 +1233,7 @@ function applySnapshot(snapshot, snapshotBytes = 0) {
   lastShapeCounts = groupCache.shapeCounts;
   frameSnapshot(snapshot, bodies);
   hud.scene.textContent = snapshot.scene ?? "Unknown";
-  syncRampControls(snapshot.scene ?? null);
+  syncSceneControls(snapshot.scene ?? null);
   hud.frame.textContent = String(snapshot.frame ?? 0);
   hud.bodies.textContent = String(bodies.length);
   hud.batches.textContent = String(batches.size);
@@ -1259,6 +1338,50 @@ function setSampleMode(statusText = "Sample scene") {
   hud.status.textContent = statusText;
   updateNativeControls();
   updateSampleScene();
+}
+
+// Loading notice. The server accepts a connection before its GPU pipelines
+// are built and sends nothing until they are, which takes several seconds on
+// a first start; a scene change is quick but not instant on a large scene.
+// The notice goes up when a wait begins and comes down with the first
+// snapshot that ends it. `scene` names the scene being waited for, or is null
+// when any snapshot will do.
+const loadingOverlay = document.getElementById("loading-overlay");
+const loadingTitle = document.getElementById("loading-title");
+const loadingDetail = document.getElementById("loading-detail");
+const LOADING_SHOW_DELAY_MS = 300; // a wait shorter than this shows nothing
+let loadingWait = null;
+
+function beginLoading(title, hint, scene = null) {
+  endLoading();
+  loadingWait = { title, hint, scene, began: performance.now(), showTimer: 0, tickTimer: 0 };
+  const wait = loadingWait;
+  wait.showTimer = setTimeout(() => {
+    const tick = () => {
+      const seconds = Math.floor((performance.now() - wait.began) / 1000);
+      loadingDetail.textContent = seconds >= 2 ? `${wait.hint} ${seconds} s so far.` : wait.hint;
+    };
+    loadingTitle.textContent = wait.title;
+    tick();
+    loadingOverlay.hidden = false;
+    wait.tickTimer = setInterval(tick, 1000);
+  }, LOADING_SHOW_DELAY_MS);
+}
+
+function endLoading() {
+  if (!loadingWait) {
+    return;
+  }
+  clearTimeout(loadingWait.showTimer);
+  clearInterval(loadingWait.tickTimer);
+  loadingWait = null;
+  loadingOverlay.hidden = true;
+}
+
+function loadingSnapshotArrived(snapshot) {
+  if (loadingWait && (!loadingWait.scene || snapshot.scene === loadingWait.scene)) {
+    endLoading();
+  }
 }
 
 function sendCommand(command, value) {
@@ -1678,8 +1801,10 @@ function beginBrowserDrag(event) {
 
 nativeLoadButton.addEventListener("click", () => {
   endBrowserDrag();
-  resetRampControl();
-  sendCommand("scene", nativeSceneSelect.value);
+  resetSceneControls();
+  if (sendCommand("scene", nativeSceneSelect.value)) {
+    beginLoading(`Loading ${nativeSceneSelect.value}`, "Building the scene.", nativeSceneSelect.value);
+  }
   applyNativeBackendSelection();
 });
 
@@ -1699,7 +1824,7 @@ nativeStepButton.addEventListener("click", () => {
 
 nativeResetButton.addEventListener("click", () => {
   endBrowserDrag();
-  resetRampControl();
+  resetSceneControls();
   sendCommand("reset", true);
 });
 debugToggleButton.addEventListener("click", () => {
@@ -1805,6 +1930,7 @@ function connectWebSocket() {
     nativeConnected = true;
     hud.mode.textContent = "Native";
     hud.status.textContent = "Connected";
+    beginLoading("Starting GPU physics", "Compiling shaders. A first start takes about 15 seconds.");
     if (snapshotMode === "binary") {
       sendCommand("snapshotMode", "binary");
       latestSnapshotMode = "binary";
@@ -1816,6 +1942,7 @@ function connectWebSocket() {
   });
   socket.addEventListener("close", () => {
     socket = null;
+    endLoading();
     setSampleMode(nativeConnected ? "Bridge disconnected" : "Bridge unavailable");
     scheduleReconnect();
   });
@@ -1904,6 +2031,7 @@ function consumeNativeSnapshot() {
     parseMs = performance.now() - parseBegin;
     hud.parseMs.textContent = `${parseMs.toFixed(2)} ms`;
     if (snapshot?.type === "snapshot") {
+      loadingSnapshotArrived(snapshot);
       applySnapshot(snapshot, snapshotBytes);
     }
   } catch (error) {

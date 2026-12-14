@@ -835,6 +835,8 @@ int runBenchmark(const char *scene, int frames, int warmupFrames, bool resetAfte
     out << "\"avbdGpuBodies\":" << avbdStats.bodies << ",";
     out << "\"avbdGpuContacts\":" << avbdStats.contacts << ",";
     out << "\"avbdGpuSpherePairs\":" << avbdStats.spherePairs << ",";
+    out << "\"avbdGpuManifoldPairs\":" << avbdStats.manifoldPairs << ",";
+    out << "\"avbdGpuManifoldPairsTouching\":" << avbdStats.manifoldPairsTouching << ",";
     out << "\"avbdGpuJoints\":" << avbdStats.joints << ",";
     out << "\"avbdGpuSprings\":" << avbdStats.springs << ",";
     out << "\"avbdGpuColors\":" << avbdStats.colors << ",";

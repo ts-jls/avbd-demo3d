@@ -111,8 +111,11 @@ void countForceForStats(Solver *solver, Force *force)
 }
 
 // Pairs the GPU narrowphase understands: sphere-sphere, and a dynamic
-// sphere against a static box or cylinder.
-bool isGpuNarrowphasePair(Rigid *bodyA, Rigid *bodyB)
+// sphere against a box or cylinder. A moving box or cylinder goes to the GPU
+// only while the backend takes box and cylinder manifolds too (it offers
+// manifoldPairSink), so AVBD_CPU_MANIFOLDS=1 keeps these pairs on the CPU as
+// well.
+bool isGpuNarrowphasePair(Solver *solver, Rigid *bodyA, Rigid *bodyB)
 {
     bool sphereA = bodyA->shape.type == RIGID_SHAPE_SPHERE;
     bool sphereB = bodyB->shape.type == RIGID_SHAPE_SPHERE;
@@ -120,9 +123,109 @@ bool isGpuNarrowphasePair(Rigid *bodyA, Rigid *bodyB)
         return true;
     Rigid *sphere = sphereA ? bodyA : (sphereB ? bodyB : 0);
     Rigid *other = sphereA ? bodyB : bodyA;
-    if (!sphere || sphere->mass <= 0.0f || other->mass > 0.0f)
+    if (!sphere || sphere->mass <= 0.0f)
+        return false;
+    if (other->mass > 0.0f && (!solver->manifoldPairSink || solver->useExternalManifoldContacts))
         return false;
     return other->shape.type == RIGID_SHAPE_BOX || other->shape.type == RIGID_SHAPE_CYLINDER;
+}
+
+// Whether a GPU narrowphase pair is worth handing over. A moving box or
+// cylinder among small spheres overlaps the bounding spheres of many times
+// more spheres than it touches, and its GPU solve walks every pair it is
+// given, one after another. So a sphere that cannot touch it this step is
+// dropped here, by a test that never rejects what the narrowphase would
+// accept: beyond the cylinder's surface by more than the radius, or beyond a
+// box face by more than the radius plus the step's relative travel (the
+// reach of the swept test, see sweptSphereBoxContact). Other pairs pass.
+bool gpuNarrowphasePairInReach(Solver *solver, Rigid *bodyA, Rigid *bodyB)
+{
+    bool sphereA = bodyA->shape.type == RIGID_SHAPE_SPHERE;
+    bool sphereB = bodyB->shape.type == RIGID_SHAPE_SPHERE;
+    Rigid *sphere = sphereA ? bodyA : bodyB;
+    Rigid *other = sphereA ? bodyB : bodyA;
+    if ((sphereA && sphereB) || other->mass <= 0.0f)
+        return true;
+
+    float3 local = rotate(conjugate(other->positionAng), sphere->positionLin - other->positionLin);
+    float reach = sphere->shape.radius * 1.001f + 1.0e-5f;
+    if (other->shape.type == RIGID_SHAPE_CYLINDER)
+    {
+        float radial = max(sqrtf(local.x * local.x + local.y * local.y) - other->shape.radius, 0.0f);
+        float axial = max(fabsf(local.z) - other->shape.halfLength, 0.0f);
+        return radial * radial + axial * axial <= reach * reach;
+    }
+    reach += length(sphere->velocityLin - other->velocityLin) * solver->dt * 1.001f;
+    float3 half = other->size * 0.5f;
+    return fabsf(local.x) - half.x <= reach && fabsf(local.y) - half.y <= reach && fabsf(local.z) - half.z <= reach;
+}
+
+// Pairs whose whole manifold the GPU backend builds: boxes and cylinders in
+// any combination, at least one of them moving.
+bool isGpuManifoldPair(Solver *solver, Rigid *bodyA, Rigid *bodyB)
+{
+    if (!solver->manifoldPairSink || solver->useExternalManifoldContacts)
+        return false;
+    bool shapeA = bodyA->shape.type == RIGID_SHAPE_BOX || bodyA->shape.type == RIGID_SHAPE_CYLINDER;
+    bool shapeB = bodyB->shape.type == RIGID_SHAPE_BOX || bodyB->shape.type == RIGID_SHAPE_CYLINDER;
+    return shapeA && shapeB && (bodyA->mass > 0.0f || bodyB->mass > 0.0f);
+}
+
+// Half extents of the box that bounds a box or a cylinder in its own frame
+// (a cylinder's axis is its local z).
+inline float3 boundingHalfExtents(const Rigid *body)
+{
+    if (body->shape.type == RIGID_SHAPE_CYLINDER)
+        return float3{body->shape.radius, body->shape.radius, body->shape.halfLength};
+    return body->size * 0.5f;
+}
+
+// Whether a box/cylinder pair whose bounding spheres overlap can be in
+// contact. The bounding sphere of a cube has about five times the cube's
+// volume, so in a pile about half the pairs it reports are not touching. Each
+// such pair sent to the GPU costs a run of the contact kernel and, worse, an
+// edge in the graph the solver colours, which means more solver passes.
+//
+// The test is the face-axis half of the separating axis test on the two
+// bounding boxes: a gap along any of the six face normals means no contact.
+// It never rejects a pair the contact kernel would accept, because the kernel
+// applies the same test with no allowance for a gap. The one exception is a
+// cylinder on a thin static plate, which the kernel holds on the plate's top
+// however far it has sunk, so that pair is always kept.
+bool manifoldPairMayTouch(const Rigid *bodyA, const Rigid *bodyB)
+{
+    const float tolerance = 0.005f;
+    bool cylinderA = bodyA->shape.type == RIGID_SHAPE_CYLINDER;
+    bool cylinderB = bodyB->shape.type == RIGID_SHAPE_CYLINDER;
+    if (cylinderA != cylinderB && (cylinderA ? bodyB : bodyA)->mass <= 0.0f)
+        return true;
+
+    float3 halfA = boundingHalfExtents(bodyA);
+    float3 halfB = boundingHalfExtents(bodyB);
+    float3 axisA[3] = {rotate(bodyA->positionAng, float3{1, 0, 0}), rotate(bodyA->positionAng, float3{0, 1, 0}), rotate(bodyA->positionAng, float3{0, 0, 1})};
+    float3 axisB[3] = {rotate(bodyB->positionAng, float3{1, 0, 0}), rotate(bodyB->positionAng, float3{0, 1, 0}), rotate(bodyB->positionAng, float3{0, 0, 1})};
+    float3 delta = bodyB->positionLin - bodyA->positionLin;
+
+    for (int i = 0; i < 3; ++i)
+    {
+        float reachB = halfB[0] * fabsf(dot(axisA[i], axisB[0])) + halfB[1] * fabsf(dot(axisA[i], axisB[1])) + halfB[2] * fabsf(dot(axisA[i], axisB[2]));
+        if (fabsf(dot(delta, axisA[i])) > halfA[i] + reachB + tolerance)
+            return false;
+        float reachA = halfA[0] * fabsf(dot(axisB[i], axisA[0])) + halfA[1] * fabsf(dot(axisB[i], axisA[1])) + halfA[2] * fabsf(dot(axisB[i], axisA[2]));
+        if (fabsf(dot(delta, axisB[i])) > halfB[i] + reachA + tolerance)
+            return false;
+    }
+    return true;
+}
+
+void sinkManifoldPair(Solver *solver, Rigid *bodyA, Rigid *bodyB)
+{
+    if (bodyA->denseId < bodyB->denseId)
+        solver->manifoldPairSink->push_back({bodyA, bodyB});
+    else
+        solver->manifoldPairSink->push_back({bodyB, bodyA});
+    bodyA->gpuPairCount++;
+    bodyB->gpuPairCount++;
 }
 
 // Handles a pair whose bounding spheres already overlap: checks existing
@@ -143,13 +246,21 @@ void processSphereHit(Solver *solver, Rigid *bodyA, Rigid *bodyB)
 
     if (constrained)
         solver->stats.constrainedHits++;
-    else if (solver->spherePairSink && isGpuNarrowphasePair(bodyA, bodyB))
+    else if (solver->spherePairSink && isGpuNarrowphasePair(solver, bodyA, bodyB))
     {
         // Narrowphase and contact warmstarting for these pairs run on the
         // GPU; no CPU manifold is allocated.
-        solver->spherePairSink->push_back({bodyA, bodyB});
-        bodyA->gpuPairCount++;
-        bodyB->gpuPairCount++;
+        if (gpuNarrowphasePairInReach(solver, bodyA, bodyB))
+        {
+            solver->spherePairSink->push_back({bodyA, bodyB});
+            bodyA->gpuPairCount++;
+            bodyB->gpuPairCount++;
+        }
+    }
+    else if (isGpuManifoldPair(solver, bodyA, bodyB))
+    {
+        if (manifoldPairMayTouch(bodyA, bodyB))
+            sinkManifoldPair(solver, bodyA, bodyB);
     }
     else
     {
@@ -190,6 +301,7 @@ void broadphaseAllPairs(Solver *solver)
 struct BroadphaseChunkOut
 {
     std::vector<std::pair<int, int>> sinkPairs;     // GPU narrowphase pairs
+    std::vector<std::pair<int, int>> gpuManifoldPairs; // GPU box/cylinder manifolds
     std::vector<std::pair<int, int>> manifoldPairs; // need CPU manifolds
     int checks = 0;
     int hits = 0;
@@ -207,8 +319,16 @@ inline void classifyHit(Solver *solver, BroadphaseChunkOut &out, Rigid *bodyA, R
                            : bodyB->constrainedTo(bodyA);
     if (constrained)
         out.constrainedHits++;
-    else if (solver->spherePairSink && isGpuNarrowphasePair(bodyA, bodyB))
-        out.sinkPairs.push_back({indexA, indexB});
+    else if (solver->spherePairSink && isGpuNarrowphasePair(solver, bodyA, bodyB))
+    {
+        if (gpuNarrowphasePairInReach(solver, bodyA, bodyB))
+            out.sinkPairs.push_back({indexA, indexB});
+    }
+    else if (isGpuManifoldPair(solver, bodyA, bodyB))
+    {
+        if (manifoldPairMayTouch(bodyA, bodyB))
+            out.gpuManifoldPairs.push_back({indexA, indexB});
+    }
     else
         out.manifoldPairs.push_back({indexA, indexB});
 }
@@ -239,6 +359,8 @@ void applyBroadphaseChunks(Solver *solver, const std::vector<Rigid *> &bodies, s
             bodyA->gpuPairCount++;
             bodyB->gpuPairCount++;
         }
+        for (const std::pair<int, int> &pair : out.gpuManifoldPairs)
+            sinkManifoldPair(solver, bodies[pair.first], bodies[pair.second]);
         for (const std::pair<int, int> &pair : out.manifoldPairs)
         {
             new Manifold(solver, bodies[pair.first], bodies[pair.second]);
@@ -625,8 +747,55 @@ void broadphaseExternalPairs(Solver *solver)
     solver->stats.spatialHashCandidateMs = elapsedMs(candidateBegin, Clock::now());
 }
 
+// Rolling resistance on one contact pair. A sphere resists any turning
+// against the body it touches. A cylinder resists rolling along its side and
+// rocking on a rim; flat on a cap it does not roll, and friction holds it.
+void applyRollingResistance(Solver &solver, Manifold *manifold)
+{
+    if (solver.sphereRollingResistance <= 0.0f || manifold->bodyA->friction * manifold->bodyB->friction <= 0.0f)
+        return;
+    // Two spheres are left alone: their pairs are solved on the GPU, where
+    // walking every pair again on the CPU costs more than the solve.
+    if (manifold->bodyA->shape.type == RIGID_SHAPE_SPHERE && manifold->bodyB->shape.type == RIGID_SHAPE_SPHERE)
+        return;
+
+    bool rolling = false;
+    for (int i = 0; i < manifold->numContacts; ++i)
+        rolling = rolling || (manifold->contacts[i].feature.key & MANIFOLD_FEATURE_ROLLING) != 0;
+
+    float3 spinA = manifold->bodyA->velocityAng;
+    float3 spinB = manifold->bodyB->velocityAng;
+    for (int side = 0; side < 2; ++side)
+    {
+        Rigid *body = side == 0 ? manifold->bodyA : manifold->bodyB;
+        Rigid *other = side == 0 ? manifold->bodyB : manifold->bodyA;
+        float3 relative = side == 0 ? spinA - spinB : spinB - spinA;
+        if (body->shape.type == RIGID_SHAPE_CYLINDER)
+        {
+            if (!rolling)
+                continue;
+            float3 axis = rotate(body->positionAng, float3{0.0f, 0.0f, 1.0f});
+            if (fabsf(dot(axis, manifold->basis[0])) <= 0.5f)
+                relative = axis * dot(relative, axis); // on its side: only the roll about its axis
+        }
+        else if (body->shape.type != RIGID_SHAPE_SPHERE)
+        {
+            continue;
+        }
+        solver.applyRollingResistance(body, relative, other->mass > 0.0f);
+    }
+}
+
 void applySphereRollingFriction(Solver &solver, Manifold *manifold)
 {
+    if (manifold->numContacts <= 0)
+        return;
+    if (solver.sphereContactFriction)
+    {
+        applyRollingResistance(solver, manifold);
+        return;
+    }
+
     Rigid *sphere = 0;
     Rigid *other = 0;
     if (manifold->bodyA->shape.type == RIGID_SHAPE_SPHERE)
@@ -640,18 +809,12 @@ void applySphereRollingFriction(Solver &solver, Manifold *manifold)
         other = manifold->bodyA;
     }
 
-    if (!sphere || sphere->mass <= 0.0f || other->mass > 0.0f || manifold->numContacts <= 0)
+    if (!sphere || sphere->mass <= 0.0f || other->mass > 0.0f)
         return;
 
     float materialFriction = sqrtf(sphere->friction * other->friction);
     if (materialFriction <= 0.0f)
         return;
-
-    if (solver.sphereContactFriction)
-    {
-        solver.applySphereRollingResistance(sphere);
-        return;
-    }
 
     float blend = clamp(materialFriction * 0.08f, 0.0f, 0.18f);
     for (int i = 0; i < manifold->numContacts; ++i)
@@ -680,7 +843,7 @@ std::unique_ptr<PhysicsBackend> makeCpuReferencePhysicsBackend()
 }
 
 Solver::Solver()
-    : bodies(0), forces(0), physicsBackend(makeCpuReferencePhysicsBackend()), useExternalBroadphasePairs(false), useExternalManifoldContacts(false), broadphaseMode(BROADPHASE_UNIFORM_GRID), spatialHashCellSize(SPATIAL_HASH_CELL_SIZE), skipIgnoreCollisionSolverWork(false), skipJointSolverWork(false), sphereContactFriction(true), sphereRollingResistance(DEFAULT_SPHERE_ROLLING_RESISTANCE), skipIgnoreCollisionInitializationWork(false), skipJointInitializationWork(false), deepProfiling(false), stats{}, spherePairSink(0)
+    : bodies(0), forces(0), physicsBackend(makeCpuReferencePhysicsBackend()), useExternalBroadphasePairs(false), useExternalManifoldContacts(false), broadphaseMode(BROADPHASE_UNIFORM_GRID), spatialHashCellSize(SPATIAL_HASH_CELL_SIZE), skipIgnoreCollisionSolverWork(false), skipJointSolverWork(false), sphereContactFriction(true), sphereRollingResistance(DEFAULT_SPHERE_ROLLING_RESISTANCE), skipIgnoreCollisionInitializationWork(false), skipJointInitializationWork(false), deepProfiling(false), stats{}, spherePairSink(0), manifoldPairSink(0)
 {
     defaultParams();
 }
@@ -901,17 +1064,22 @@ Rigid *Solver::pick(float3 origin, float3 dir, float3 &local)
     return bestBody;
 }
 
-// Rolling resistance for a sphere touching a static body, used when sphere
-// contacts have real friction. A constant torque coefficient * weight * radius
-// opposes the spin, so a rolling sphere slows steadily and comes to rest.
-void Solver::applySphereRollingResistance(Rigid *sphere) const
+// Rolling resistance for a sphere or cylinder against the body it touches,
+// used when sphere contacts have real friction. A constant torque
+// coefficient * weight * radius opposes the body's spin relative to the
+// other, so a rolling body slows steadily and comes to rest. Against a
+// dynamic body each of the two takes at most half of the relative spin.
+void Solver::applyRollingResistance(Rigid *body, float3 relativeSpin, bool otherIsDynamic) const
 {
-    float spin = length(sphere->velocityAng);
-    if (spin <= 0.0f || sphereRollingResistance <= 0.0f || sphere->shape.radius <= 0.0f)
+    float spin = length(relativeSpin);
+    if (body->mass <= 0.0f || spin <= 0.0f || sphereRollingResistance <= 0.0f || body->shape.radius <= 0.0f)
         return;
-    // torque / inertia with inertia = 2/5 m r^2 and weight = m |g|
-    float drop = sphereRollingResistance * fabsf(gravity) * 2.5f / sphere->shape.radius * dt;
-    sphere->velocityAng = sphere->velocityAng * (drop >= spin ? 0.0f : 1.0f - drop / spin);
+    // torque / inertia with weight = m |g| and inertia 2/5 m r^2 for a
+    // sphere, 1/2 m r^2 for a cylinder about its axis
+    float inertiaFactor = body->shape.type == RIGID_SHAPE_CYLINDER ? 2.0f : 2.5f;
+    float drop = sphereRollingResistance * fabsf(gravity) * inertiaFactor / body->shape.radius * dt;
+    float limit = otherIsDynamic ? spin * 0.5f : spin;
+    body->velocityAng -= relativeSpin * (min(drop, limit) / spin);
 }
 
 bool Solver::setTiltTargetDegrees(float degrees)
@@ -947,10 +1115,76 @@ void Solver::advanceTilt()
     tilt.lift->rA = anchor;
 }
 
+bool Solver::setBeltSpeed(float speed)
+{
+    if (belt.bodies.empty() || !std::isfinite(speed))
+        return false;
+    belt.speed = clamp(speed, -belt.maxSpeed, belt.maxSpeed);
+    for (Rigid *body : belt.bodies)
+        body->surfaceVelocity = belt.direction * belt.speed;
+    return true;
+}
+
+bool Solver::setVibrationAmplitude(float metres)
+{
+    if (vibration.bodies.empty() || !std::isfinite(metres))
+        return false;
+    vibration.targetAmplitude = clamp(metres, 0.0f, vibration.maxAmplitude);
+    return true;
+}
+
+bool Solver::setVibrationFrequency(float hertz)
+{
+    if (vibration.bodies.empty() || !std::isfinite(hertz))
+        return false;
+    vibration.frequency = clamp(hertz, 0.0f, vibration.maxFrequency);
+    return true;
+}
+
+// Gives the pan bodies the velocity that carries them to this step's point
+// on the stroke; prepareStep moves a static body that has a velocity. The
+// amplitude eases toward its command so a change does not jolt the load.
+void Solver::advanceVibration()
+{
+    if (vibration.bodies.empty())
+        return;
+    float maxChange = vibration.maxAmplitude * dt * 2.0f; // full range in half a second
+    vibration.amplitude += clamp(vibration.targetAmplitude - vibration.amplitude, -maxChange, maxChange);
+    const float twoPi = 6.28318530717958647692f;
+    vibration.phase = fmodf(vibration.phase + twoPi * vibration.frequency * dt, twoPi);
+    float3 offset = vibration.direction * (vibration.amplitude * sinf(vibration.phase));
+    for (size_t i = 0; i < vibration.bodies.size(); ++i)
+    {
+        Rigid *body = vibration.bodies[i];
+        body->velocityLin = (vibration.rest[i] + offset - body->positionLin) / dt;
+    }
+}
+
+bool Solver::setSurfaceFriction(float mu)
+{
+    if (surfaceBodies.empty() || surfaceObjectFriction <= 0.0f || !std::isfinite(mu) || mu < 0.0f)
+        return false;
+    // Pair friction is sqrt(surface * object).
+    float friction = mu * mu / surfaceObjectFriction;
+    for (Rigid *body : surfaceBodies)
+        body->friction = friction;
+    return true;
+}
+
+void Solver::advanceControls()
+{
+    advanceTilt();
+    advanceVibration();
+}
+
 void Solver::clear()
 {
     sphereRollingResistance = DEFAULT_SPHERE_ROLLING_RESISTANCE;
     tilt = TiltControl{};
+    belt = BeltControl{};
+    vibration = VibrationControl{};
+    surfaceBodies.clear();
+    surfaceObjectFriction = 0.0f;
     while (forces)
         delete forces;
 
@@ -1118,9 +1352,12 @@ void Solver::prepareStep(bool worldAlreadySynced)
     if (deepProfiling && stats.activeBodyCount > 0)
         stats.avgAttachedForces /= (float)stats.activeBodyCount;
 
-    if (spherePairSink)
+    if (spherePairSink || manifoldPairSink)
     {
-        spherePairSink->clear();
+        if (spherePairSink)
+            spherePairSink->clear();
+        if (manifoldPairSink)
+            manifoldPairSink->clear();
         for (Rigid *body = bodies; body != 0; body = body->next)
             body->gpuPairCount = 0;
     }
@@ -1209,6 +1446,13 @@ void Solver::prepareStep(bool worldAlreadySynced)
         {
             body->positionLin = body->positionLin + body->velocityLin * dt + float3{0, 0, gravity} * (accelWeight * dt * dt);
             body->positionAng = body->positionAng + body->velocityAng * dt;
+        }
+        else if (lengthSq(body->velocityLin) > 0.0f || lengthSq(body->velocityAng) > 0.0f)
+        {
+            // A static body with a velocity is driven: it moves exactly as
+            // told, and its contacts see that motion as position - initial.
+            body->positionLin = body->inertialLin;
+            body->positionAng = body->inertialAng;
         }
 
         // Unconstrained bodies solve exactly to their inertial prediction. Do it once

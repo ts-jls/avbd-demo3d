@@ -21,6 +21,10 @@
 #define PENALTY_MIN 1.0f           // Minimum penalty parameter
 #define PENALTY_MAX 10000000000.0f // Maximum penalty parameter
 #define COLLISION_MARGIN 0.01f     // Margin for collision detection to avoid flickering contacts
+// Set in a contact's feature key when the contact point travels over a
+// cylinder's surface as the cylinder turns (its side or a rim). Such a
+// contact takes its location afresh every step, as a sphere's does.
+#define MANIFOLD_FEATURE_ROLLING 0x00800000
 #define STICK_THRESH 0.00001f      // Position threshold for sticking contacts (ie static friction)
 #define SHOW_CONTACTS true         // Whether to show contacts in the debug draw
 
@@ -215,7 +219,11 @@ struct Rigid
     float friction;
     float radius;
     int attachedForceCount;
-    int gpuPairCount; // sphere pairs routed to the GPU narrowphase this step
+    int gpuPairCount; // pairs routed to the GPU narrowphase this step
+    // Velocity of the body's surface relative to the body, in its local
+    // frame: a conveyor belt is a body that stays put while its surface runs.
+    // Contacts see it as tangential motion; the normal part is ignored.
+    float3 surfaceVelocity;
 
     Rigid(Solver *solver, float3 size, float density, float friction, float3 position, float3 velocity = float3{0, 0, 0});
     static Rigid *makeSphere(Solver *solver, float radius, float density, float friction, float3 position, float3 velocity = float3{0, 0, 0});
@@ -326,6 +334,9 @@ struct Manifold : Force
     float3x3 basis; // Normal in the first row (pointing from B to A), and tangents in the second and third rows
     int numContacts;
     float friction;
+    // This step's tangential travel of A's surface relative to B's, in the
+    // contact basis (row 0 unused). Zero unless a body has surfaceVelocity.
+    float3 surfaceShift;
 
     Manifold(Solver *solver, Rigid *bodyA, Rigid *bodyB);
 
@@ -373,8 +384,9 @@ struct Solver
     // Coulomb friction on contacts that involve a sphere. Off restores the
     // old model: frictionless sphere contacts plus a post-step rolling blend.
     bool sphereContactFriction;
-    // Rolling resistance coefficient for a sphere on a static body: the
-    // resisting torque is coefficient * weight * radius. Reset by clear().
+    // Rolling resistance coefficient for a sphere or cylinder rolling on
+    // another body: the resisting torque is coefficient * weight * radius.
+    // Reset by clear().
     float sphereRollingResistance;
     static constexpr float DEFAULT_SPHERE_ROLLING_RESISTANCE = 0.02f;
     // Scene-owned tilting surface: a body hinged along one edge whose far
@@ -395,6 +407,44 @@ struct Solver
     TiltControl tilt;
     bool setTiltTargetDegrees(float degrees);
     void advanceTilt();
+    // Scene-owned conveyor belt: static bodies whose surface runs along
+    // `direction` (body local) at `speed`. Reset by clear().
+    struct BeltControl
+    {
+        std::vector<Rigid *> bodies;
+        float3 direction = {1, 0, 0};
+        float speed = 0.0f;    // metres per second
+        float maxSpeed = 0.0f; // command limit, either direction
+    };
+    BeltControl belt;
+    bool setBeltSpeed(float speed);
+    // Scene-owned vibrating pan: static bodies that advanceVibration() moves
+    // as one along `direction`, as rest + direction * amplitude * sin(phase).
+    // Reset by clear().
+    struct VibrationControl
+    {
+        std::vector<Rigid *> bodies;
+        std::vector<float3> rest;
+        float3 direction = {1, 0, 0}; // unit, world
+        float amplitude = 0.0f;       // current, metres
+        float targetAmplitude = 0.0f; // commanded, metres
+        float maxAmplitude = 0.0f;
+        float frequency = 0.0f; // hertz
+        float maxFrequency = 0.0f;
+        float phase = 0.0f; // radians
+    };
+    VibrationControl vibration;
+    bool setVibrationAmplitude(float metres);
+    bool setVibrationFrequency(float hertz);
+    void advanceVibration();
+    // Scene-owned friction adjustment: setSurfaceFriction(mu) gives
+    // `surfaceBodies` the friction that makes their contact with an object of
+    // friction `surfaceObjectFriction` have coefficient mu. Reset by clear().
+    std::vector<Rigid *> surfaceBodies;
+    float surfaceObjectFriction = 0.0f;
+    bool setSurfaceFriction(float mu);
+    // Runs every scene control for one step. Call before step().
+    void advanceControls();
     bool skipIgnoreCollisionInitializationWork;
     bool skipJointInitializationWork;
     bool deepProfiling;
@@ -409,6 +459,10 @@ struct Solver
     // manifolds. The GPU AVBD backend installs this to run sphere narrowphase
     // and contact warmstarting entirely on the GPU.
     std::vector<std::pair<Rigid *, Rigid *>> *spherePairSink;
+    // Box and cylinder pairs whose contacts the GPU backend finds and keeps.
+    // The body with the lower denseId comes first, so a pair's contact
+    // features mean the same thing every step.
+    std::vector<std::pair<Rigid *, Rigid *>> *manifoldPairSink;
 
     Solver();
     ~Solver();
@@ -416,7 +470,7 @@ struct Solver
     Rigid *pick(float3 origin, float3 dir, float3 &local);
     void clear();
     void defaultParams();
-    void applySphereRollingResistance(Rigid *sphere) const;
+    void applyRollingResistance(Rigid *body, float3 relativeSpin, bool otherIsDynamic) const;
     void step();
     void stepCpuReference(bool worldAlreadySynced = false);
 

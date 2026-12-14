@@ -28,6 +28,67 @@ body,
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.22);
 }
 
+#loading-overlay {
+  position: fixed;
+  z-index: 3;
+  top: 50%;
+  left: 50%;
+  width: min(360px, calc(100vw - 28px));
+  padding: 16px 18px;
+  transform: translate(-50%, -50%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(13, 18, 26, 0.88);
+  backdrop-filter: blur(8px);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.22);
+}
+
+#loading-overlay[hidden] {
+  display: none;
+}
+
+.loading-title {
+  font-weight: 600;
+}
+
+.loading-detail {
+  min-height: 1.3em;
+  opacity: 0.7;
+  font-size: 12px;
+}
+
+/* The server reports no progress while it prepares, so the bar only shows
+   that work is under way; the detail line counts the seconds. */
+.loading-bar {
+  position: relative;
+  height: 4px;
+  margin: 12px 0 10px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.loading-bar-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 35%;
+  background: #6cb6ff;
+  animation: loading-slide 1.4s ease-in-out infinite;
+}
+
+@keyframes loading-slide {
+  from { left: -35%; }
+  to { left: 100%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .loading-bar-fill {
+    left: 0;
+    width: 100%;
+    animation: none;
+    opacity: 0.6;
+  }
+}
+
 #hud {
   top: 14px;
   right: 14px;
@@ -67,17 +128,33 @@ body,
   max-width: min(760px, calc(100vw - 28px));
 }
 
-#ramp-controls:not([hidden]) {
+#scene-controls:not([hidden]) {
   display: inline-flex;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 10px 18px;
   align-items: center;
 }
 
-#ramp-angle {
+.scene-control {
+  display: inline-flex;
+  gap: 10px;
+  align-items: center;
+  white-space: nowrap;
+}
+
+#scene-controls input[type="range"] {
+  width: 160px;
+}
+
+#scene-controls strong {
+  min-width: 5.5em;
+}
+
+#scene-controls #ramp-angle {
   width: 200px;
 }
 
-#ramp-readout {
+#scene-controls #ramp-angle-readout {
   min-width: 15em;
 }
 

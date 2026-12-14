@@ -221,7 +221,11 @@ inline bool addContact(Rigid* bodyA, Rigid* bodyB, Manifold::Contact* contacts, 
     return true;
 }
 
-inline bool testAxis(const OBB& boxA, const OBB& boxB, const float3& delta, const float3& axis, AxisType type, int indexA, int indexB, SatAxis& best)
+// `bias` is how much better a later candidate must be to replace an earlier
+// one. Two parallel faces overlap by the same amount to within rounding, and
+// without it the reference face, and with it every contact's feature key and
+// remembered force, would change hands from step to step.
+inline bool testAxis(const OBB& boxA, const OBB& boxB, const float3& delta, const float3& axis, AxisType type, int indexA, int indexB, float bias, SatAxis& best)
 {
     float lenSq = lengthSq(axis);
     if (lenSq < SAT_AXIS_EPSILON)
@@ -248,7 +252,7 @@ inline bool testAxis(const OBB& boxA, const OBB& boxB, const float3& delta, cons
     if (separation > 0.0f)
         return false;
 
-    if (!best.valid || separation > best.separation)
+    if (!best.valid || separation > best.separation + bias)
     {
         best.valid = true;
         best.type = type;
@@ -586,6 +590,25 @@ inline bool sweptSphereBoxContact(const OBB& box, Rigid* sphere, Rigid* boxBody,
     return true;
 }
 
+// Which face of a thin static box a round body meets, as a sign along the
+// thin axis. A box lying flat answers with its top whatever the body's
+// position, so a body that has sunk past the middle is still pushed up and
+// out. A wall has no top: its face is the one on the side the body was on a
+// step ago, so a wall keeps bodies on both of its sides.
+inline float thinStaticBoxSide(const OBB& box, int thinAxis, Rigid* roundBody, Rigid* boxBody, float3 roundCenter)
+{
+    float up = box.axis[thinAxis].z;
+    if (fabsf(up) >= 0.5f)
+        return up >= 0.0f ? 1.0f : -1.0f;
+    float3 before = roundCenter - (roundBody->velocityLin - boxBody->velocityLin) * roundBody->solver->dt;
+    return dot(before - box.center, box.axis[thinAxis]) >= 0.0f ? 1.0f : -1.0f;
+}
+
+// The flat top holds a round body only while its centre is over the plate.
+// Once the centre is past an edge the general test takes over and the contact
+// is with the edge, whose normal tilts outward, so the body rolls off as it
+// would in the world. Treating the top as reaching a radius past the edge kept
+// a sphere level until all of it had cleared the plate.
 inline bool thinStaticBoxTopContact(const OBB& box, Rigid* sphere, Rigid* boxBody, float3& normalBoxToSphere, float3& xBox)
 {
     if (boxBody->mass > 0.0f)
@@ -604,7 +627,7 @@ inline bool thinStaticBoxTopContact(const OBB& box, Rigid* sphere, Rigid* boxBod
 
     float3 d = sphere->positionLin - box.center;
     float3 local = {dot(d, box.axis[0]), dot(d, box.axis[1]), dot(d, box.axis[2])};
-    float sign = dot(box.axis[thinAxis], float3{0.0f, 0.0f, 1.0f}) >= 0.0f ? 1.0f : -1.0f;
+    float sign = thinStaticBoxSide(box, thinAxis, sphere, boxBody, sphere->positionLin);
     float signedDistance = local[thinAxis] * sign - box.half[thinAxis];
     if (signedDistance > sphere->shape.radius)
         return false;
@@ -613,7 +636,7 @@ inline bool thinStaticBoxTopContact(const OBB& box, Rigid* sphere, Rigid* boxBod
     {
         if (axis == thinAxis)
             continue;
-        if (local[axis] < -box.half[axis] - sphere->shape.radius || local[axis] > box.half[axis] + sphere->shape.radius)
+        if (local[axis] < -box.half[axis] || local[axis] > box.half[axis])
             return false;
     }
 
@@ -645,7 +668,7 @@ inline bool thinStaticBoxTopContactRound(const OBB& box, Rigid* roundBody, Rigid
     if (box.half[thinAxis] * 4.0f > min(box.half[axisA], box.half[axisB]))
         return false;
 
-    float sign = dot(box.axis[thinAxis], float3{0.0f, 0.0f, 1.0f}) >= 0.0f ? 1.0f : -1.0f;
+    float sign = thinStaticBoxSide(box, thinAxis, roundBody, boxBody, roundBody->positionLin);
     float3 normal = box.axis[thinAxis] * sign;
 
     float3 segA;
@@ -668,7 +691,7 @@ inline bool thinStaticBoxTopContactRound(const OBB& box, Rigid* roundBody, Rigid
     {
         if (axis == thinAxis)
             continue;
-        if (local[axis] < -box.half[axis] - roundBody->shape.radius || local[axis] > box.half[axis] + roundBody->shape.radius)
+        if (local[axis] < -box.half[axis] || local[axis] > box.half[axis])
             return false;
     }
 
@@ -696,7 +719,7 @@ inline bool addThinStaticBoxTopRoundContact(const OBB& box, Rigid* roundBody, Ri
     {
         if (axis == thinAxis)
             continue;
-        if (local[axis] < -box.half[axis] - roundBody->shape.radius || local[axis] > box.half[axis] + roundBody->shape.radius)
+        if (local[axis] < -box.half[axis] || local[axis] > box.half[axis])
             return false;
     }
 
@@ -730,7 +753,7 @@ inline int collideThinStaticBoxTopRound(const OBB& box, Rigid* roundBody, Rigid*
     if (box.half[thinAxis] * 4.0f > min(box.half[axisA], box.half[axisB]))
         return -1;
 
-    float sign = dot(box.axis[thinAxis], float3{0.0f, 0.0f, 1.0f}) >= 0.0f ? 1.0f : -1.0f;
+    float sign = thinStaticBoxSide(box, thinAxis, roundBody, boxBody, roundBody->positionLin);
     float3 normal = box.axis[thinAxis] * sign;
     float3 normalAB = roundIsA ? -normal : normal;
     basisOut = orthonormal(-normalAB);
@@ -821,7 +844,7 @@ inline int collideRoundBox(Rigid* roundBody, Rigid* boxBody, bool roundIsA, Mani
                     axis = 1;
                 if (box.half.z < box.half[axis])
                     axis = 2;
-                sign = dot(box.axis[axis], float3{0.0f, 0.0f, 1.0f}) >= 0.0f ? 1.0f : -1.0f;
+                sign = thinStaticBoxSide(box, axis, roundBody, boxBody, roundCenter);
             }
             else if (lengthSq(relativeVelocity) > SAT_AXIS_EPSILON)
             {
@@ -909,15 +932,17 @@ inline int collideBoxes(Rigid* bodyA, Rigid* bodyB, Manifold::Contact* contacts,
     bestEdge.separation = -FLT_MAX;
     bestEdge.valid = false;
 
+    const float faceBias = 5.0e-4f;
+
     for (int i = 0; i < 3; ++i)
     {
-        if (!testAxis(boxA, boxB, delta, boxA.axis[i], AXIS_FACE_A, i, -1, bestFace))
+        if (!testAxis(boxA, boxB, delta, boxA.axis[i], AXIS_FACE_A, i, -1, faceBias, bestFace))
             return 0;
     }
 
     for (int i = 0; i < 3; ++i)
     {
-        if (!testAxis(boxA, boxB, delta, boxB.axis[i], AXIS_FACE_B, -1, i, bestFace))
+        if (!testAxis(boxA, boxB, delta, boxB.axis[i], AXIS_FACE_B, -1, i, faceBias, bestFace))
             return 0;
     }
 
@@ -926,7 +951,7 @@ inline int collideBoxes(Rigid* bodyA, Rigid* bodyB, Manifold::Contact* contacts,
         for (int j = 0; j < 3; ++j)
         {
             float3 axis = cross(boxA.axis[i], boxB.axis[j]);
-            if (!testAxis(boxA, boxB, delta, axis, AXIS_EDGE, i, j, bestEdge))
+            if (!testAxis(boxA, boxB, delta, axis, AXIS_EDGE, i, j, 0.0f, bestEdge))
                 return 0;
         }
     }
@@ -954,7 +979,531 @@ inline int collideBoxes(Rigid* bodyA, Rigid* bodyB, Manifold::Contact* contacts,
     return buildFaceManifold(bodyA, bodyB, boxA, boxB, false, best.indexB, best.normalAB, contacts);
 }
 
-inline bool thinStaticBoxTopFrame(const OBB& box, Rigid* boxBody, int& thinAxis, float& topSign, float3& normal)
+// ---------------------------------------------------------------------------
+// Cylinders
+//
+// A cylinder meets a box or another cylinder through its real surface: two
+// flat caps, a curved side and the two rims between them. The contact
+// direction is the one of least overlap among the directions that can
+// separate the pair, found from each shape's extent along a direction, and
+// the contact points come from the surface features that face each other
+// along it.
+
+struct CylinderShape
+{
+    float3 center;
+    float3 axis;
+    quat rotation;
+    float radius;
+    float halfLength;
+};
+
+inline CylinderShape makeCylinderShape(const Rigid* body)
+{
+    CylinderShape cylinder{};
+    cylinder.center = body->positionLin;
+    cylinder.rotation = body->positionAng;
+    cylinder.axis = rotate(body->positionAng, float3{0.0f, 0.0f, 1.0f});
+    cylinder.radius = body->shape.radius;
+    cylinder.halfLength = body->shape.halfLength;
+    return cylinder;
+}
+
+// A box or a cylinder, whichever pointer is set.
+struct Convex
+{
+    const OBB* box;
+    const CylinderShape* cylinder;
+    float3 center;
+};
+
+inline Convex makeConvex(const OBB* box, const CylinderShape* cylinder)
+{
+    Convex shape{};
+    shape.box = box;
+    shape.cylinder = cylinder;
+    shape.center = cylinder ? cylinder->center : box->center;
+    return shape;
+}
+
+// Half the shape's width along a unit direction.
+inline float convexExtent(const Convex& shape, const float3& n)
+{
+    if (shape.cylinder)
+    {
+        float along = dot(n, shape.cylinder->axis);
+        return fabsf(along) * shape.cylinder->halfLength + shape.cylinder->radius * sqrtf(max(0.0f, 1.0f - along * along));
+    }
+    return shape.box->half.x * absDot(n, shape.box->axis[0])
+        + shape.box->half.y * absDot(n, shape.box->axis[1])
+        + shape.box->half.z * absDot(n, shape.box->axis[2]);
+}
+
+inline float3 convexSupport(const Convex& shape, const float3& n)
+{
+    if (shape.cylinder)
+    {
+        const CylinderShape& c = *shape.cylinder;
+        float along = dot(n, c.axis);
+        float3 radial = n - c.axis * along;
+        float radialLenSq = lengthSq(radial);
+        float3 p = c.center + c.axis * (along >= 0.0f ? c.halfLength : -c.halfLength);
+        if (radialLenSq > SAT_AXIS_EPSILON)
+            p = p + radial * (c.radius / sqrtf(radialLenSq));
+        return p;
+    }
+    return supportPoint(*shape.box, n);
+}
+
+inline float3 closestPointOnCylinder(const CylinderShape& c, const float3& p)
+{
+    float3 d = p - c.center;
+    float t = dot(d, c.axis);
+    float3 radial = d - c.axis * t;
+    float radialLen = length(radial);
+    float scale = radialLen > c.radius ? c.radius / radialLen : 1.0f;
+    return c.center + c.axis * clamp(t, -c.halfLength, c.halfLength) + radial * scale;
+}
+
+inline float3 closestPointOnConvex(const Convex& shape, const float3& p)
+{
+    return shape.cylinder ? closestPointOnCylinder(*shape.cylinder, p) : closestPointOnOBB(*shape.box, p);
+}
+
+// Gap between the shapes along n, negative when they overlap along it.
+inline float convexSeparation(const Convex& a, const Convex& b, const float3& delta, const float3& n)
+{
+    return dot(n, delta) - convexExtent(a, n) - convexExtent(b, n);
+}
+
+struct ConvexAxis
+{
+    float3 n;
+    float separation;
+    bool valid;
+    bool faceOfA;
+    int faceIndex;
+};
+
+// Offers a direction. False means it separates the shapes.
+inline bool offerAxis(const Convex& a, const Convex& b, const float3& delta, float3 axis, bool faceOfA, int faceIndex, float bias, ConvexAxis& best)
+{
+    float lenSq = lengthSq(axis);
+    if (lenSq < SAT_AXIS_EPSILON)
+        return true;
+    float3 n = axis / sqrtf(lenSq);
+    if (dot(n, delta) < 0.0f)
+        n = -n;
+    float separation = convexSeparation(a, b, delta, n);
+    if (separation > 0.0f)
+        return false;
+    if (!best.valid || separation > best.separation + bias)
+    {
+        best.valid = true;
+        best.n = n;
+        best.separation = separation;
+        best.faceOfA = faceOfA;
+        best.faceIndex = faceIndex;
+    }
+    return true;
+}
+
+// Climbs to the nearby direction of least overlap. Flat-on-flat and
+// side-on-flat directions are already peaks and stay put; a rim against an
+// edge or a corner has no closed form and is found here.
+inline void refineAxis(const Convex& a, const Convex& b, const float3& delta, float3& n, float& separation)
+{
+    float step = 0.1f;
+    for (int iteration = 0; iteration < 14 && step > 5.0e-4f; ++iteration)
+    {
+        float3x3 frame = orthonormal(n);
+        float3 bestN = n;
+        float bestSeparation = separation;
+        for (int i = 0; i < 4; ++i)
+        {
+            float3 tangent = frame[1 + (i >> 1)] * ((i & 1) ? -step : step);
+            float3 candidate = normalize(n + tangent);
+            float s = convexSeparation(a, b, delta, candidate);
+            if (s > bestSeparation + 1.0e-7f)
+            {
+                bestSeparation = s;
+                bestN = candidate;
+            }
+        }
+        if (bestSeparation > separation)
+        {
+            n = bestN;
+            separation = bestSeparation;
+        }
+        else
+        {
+            step *= 0.5f;
+        }
+    }
+}
+
+// A flat face that other features are clipped against: a box face, or a
+// cylinder cap bounded by the eight-sided outline around its circle.
+struct PlanarFace
+{
+    float3 center;
+    float3 normal;
+    float3 planeNormal[8];
+    float planeOffset[8];
+    int planeCount;
+    int id;
+};
+
+inline PlanarFace boxPlanarFace(const OBB& box, int axisIndex, const float3& outward)
+{
+    FaceFrame frame{};
+    buildFaceFrame(box, axisIndex, outward, frame);
+    PlanarFace face{};
+    face.center = frame.center;
+    face.normal = frame.normal;
+    face.planeCount = 4;
+    face.planeNormal[0] = frame.u;
+    face.planeNormal[1] = -frame.u;
+    face.planeNormal[2] = frame.v;
+    face.planeNormal[3] = -frame.v;
+    face.planeOffset[0] = dot(frame.u, frame.center) + frame.extentU;
+    face.planeOffset[1] = -dot(frame.u, frame.center) + frame.extentU;
+    face.planeOffset[2] = dot(frame.v, frame.center) + frame.extentV;
+    face.planeOffset[3] = -dot(frame.v, frame.center) + frame.extentV;
+    face.id = axisIndex;
+    return face;
+}
+
+inline PlanarFace capPlanarFace(const CylinderShape& c, const float3& outward)
+{
+    float sign = dot(outward, c.axis) >= 0.0f ? 1.0f : -1.0f;
+    PlanarFace face{};
+    face.normal = c.axis * sign;
+    face.center = c.center + face.normal * c.halfLength;
+    float3x3 frame = orthonormal(face.normal);
+    face.planeCount = 8;
+    for (int i = 0; i < 8; ++i)
+    {
+        float angle = (float)i * 0.78539816f;
+        float3 d = frame[1] * cosf(angle) + frame[2] * sinf(angle);
+        face.planeNormal[i] = d;
+        face.planeOffset[i] = dot(d, face.center) + c.radius;
+    }
+    face.id = 3;
+    return face;
+}
+
+inline PlanarFace convexPlanarFace(const Convex& shape, int faceIndex, const float3& outward)
+{
+    return shape.cylinder ? capPlanarFace(*shape.cylinder, outward) : boxPlanarFace(*shape.box, faceIndex, outward);
+}
+
+// Feature ids of a cylinder facing a flat face.
+constexpr int CYLINDER_FEATURE_CAP_FLAT = 4;   // cap lying flat: four rim points fixed on the body
+constexpr int CYLINDER_FEATURE_CAP_TILTED = 5; // cap on its rim: the lowest rim point first
+constexpr int CYLINDER_FEATURE_SIDE = 6;       // the line along the side
+
+// The part of a shape that faces a flat face with the given centre and
+// outward normal.
+inline int incidentFeature(const Convex& shape, const float3& referenceCenter, const float3& referenceNormal, float3 outVerts[4], int& id)
+{
+    if (!shape.cylinder)
+    {
+        id = chooseIncidentFaceAxis(*shape.box, referenceNormal);
+        buildIncidentFace(*shape.box, id, referenceNormal, outVerts);
+        return 4;
+    }
+
+    const CylinderShape& c = *shape.cylinder;
+    float3 toward = -referenceNormal;
+    float along = dot(c.axis, toward);
+    float3 radial = toward - c.axis * along;
+    float radialLen = length(radial);
+
+    if (fabsf(along) >= 0.7071f)
+    {
+        float3 capCenter = c.center + c.axis * (along >= 0.0f ? c.halfLength : -c.halfLength);
+        // The cap lies flat while its highest rim point still touches the
+        // face. Its lowest point is then no better known than the tilt,
+        // which at rest is noise, so the four points stay fixed on the body.
+        float3 e0;
+        bool flat = radialLen < 1.0e-4f;
+        if (!flat)
+        {
+            float3 highest = capCenter - radial * (c.radius / radialLen);
+            flat = dot(highest - referenceCenter, referenceNormal) <= 0.0f;
+        }
+        if (flat)
+        {
+            e0 = rotate(c.rotation, float3{1.0f, 0.0f, 0.0f});
+            id = CYLINDER_FEATURE_CAP_FLAT;
+        }
+        else
+        {
+            e0 = radial / radialLen;
+            id = CYLINDER_FEATURE_CAP_TILTED;
+        }
+        float3 e1 = cross(c.axis, e0);
+        outVerts[0] = capCenter + e0 * c.radius;
+        outVerts[1] = capCenter + e1 * c.radius;
+        outVerts[2] = capCenter - e0 * c.radius;
+        outVerts[3] = capCenter - e1 * c.radius;
+        return 4;
+    }
+
+    float3 e0 = radialLen > 1.0e-6f ? radial / radialLen : orthonormal(c.axis)[1];
+    outVerts[0] = c.center - c.axis * c.halfLength + e0 * c.radius;
+    outVerts[1] = c.center + c.axis * c.halfLength + e0 * c.radius;
+    id = CYLINDER_FEATURE_SIDE;
+    return 2;
+}
+
+// Contacts between a flat face of one shape and whatever part of the other
+// faces it. Returns the number of contacts added.
+inline int buildPlanarManifold(Rigid* bodyA, Rigid* bodyB, const Convex& a, const Convex& b, bool referenceIsA, const PlanarFace& face, Manifold::Contact* contacts)
+{
+    const Convex& incident = referenceIsA ? b : a;
+
+    float3 clip0[MAX_POLY_VERTS];
+    float3 clip1[MAX_POLY_VERTS];
+    int incidentId = 0;
+    int count = incidentFeature(incident, face.center, face.normal, clip0, incidentId);
+
+    float3* in = clip0;
+    float3* out = clip1;
+    for (int i = 0; i < face.planeCount; ++i)
+    {
+        count = clipPolygonAgainstPlane(in, count, face.planeNormal[i], face.planeOffset[i], out);
+        if (!count)
+            return 0;
+        float3* swap = in;
+        in = out;
+        out = swap;
+    }
+
+    int featurePrefix = (referenceIsA ? 0x08 : 0x09) << 24;
+    featurePrefix |= (face.id & 0x7F) << 16;
+    featurePrefix |= (incidentId & 0xFF) << 8;
+    if (incident.cylinder && incidentId != CYLINDER_FEATURE_CAP_FLAT)
+        featurePrefix |= MANIFOLD_FEATURE_ROLLING;
+
+    int contactCount = 0;
+    float3 contactMidpoints[MAX_CONTACTS];
+    for (int i = 0; i < count && contactCount < MAX_CONTACTS; ++i)
+    {
+        float3 pIncident = in[i];
+        float distance = dot(pIncident - face.center, face.normal);
+        if (distance > PLANE_EPSILON)
+            continue;
+
+        float3 pReference = pIncident - face.normal * distance;
+        float3 xA = referenceIsA ? pReference : pIncident;
+        float3 xB = referenceIsA ? pIncident : pReference;
+        addContact(bodyA, bodyB, contacts, contactCount, contactMidpoints, xA, xB, featurePrefix | (i & 0xFF));
+    }
+    return contactCount;
+}
+
+// The edge, side line or single point of a shape that lies furthest along a
+// direction. A single point comes back as a segment of no length.
+inline void supportSegment(const Convex& shape, const float3& dir, float3& p0, float3& p1)
+{
+    const float flat = 0.02f;
+    if (shape.cylinder)
+    {
+        const CylinderShape& c = *shape.cylinder;
+        float along = dot(dir, c.axis);
+        float3 radial = dir - c.axis * along;
+        float radialLen = length(radial);
+        if (fabsf(along) < flat && radialLen > 1.0e-6f)
+        {
+            float3 e = radial * (c.radius / radialLen);
+            p0 = c.center - c.axis * c.halfLength + e;
+            p1 = c.center + c.axis * c.halfLength + e;
+            return;
+        }
+        p0 = convexSupport(shape, dir);
+        p1 = p0;
+        return;
+    }
+
+    const OBB& box = *shape.box;
+    float3 point = box.center;
+    int freeAxis = -1;
+    for (int i = 0; i < 3; ++i)
+    {
+        float d = dot(dir, box.axis[i]);
+        if (fabsf(d) < flat)
+        {
+            if (freeAxis < 0)
+                freeAxis = i;
+        }
+        else
+        {
+            point = point + box.axis[i] * (d >= 0.0f ? box.half[i] : -box.half[i]);
+        }
+    }
+    if (freeAxis < 0)
+    {
+        p0 = point;
+        p1 = point;
+        return;
+    }
+    p0 = point - box.axis[freeAxis] * box.half[freeAxis];
+    p1 = point + box.axis[freeAxis] * box.half[freeAxis];
+}
+
+// One contact where an edge, a rim or a side meets another, or two along
+// the shared length when two straight features lie side by side.
+inline int buildEdgeManifold(Rigid* bodyA, Rigid* bodyB, const Convex& a, const Convex& b, const float3& normalAB, float separation, Manifold::Contact* contacts)
+{
+    float3 a0, a1, b0, b1;
+    supportSegment(a, normalAB, a0, a1);
+    supportSegment(b, -normalAB, b0, b1);
+
+    int contactCount = 0;
+    float3 contactMidpoints[MAX_CONTACTS];
+    int featureKey = 0x0A000000 | MANIFOLD_FEATURE_ROLLING;
+
+    float3 dA = a1 - a0;
+    float3 dB = b1 - b0;
+    float lenA = length(dA);
+    float lenB = length(dB);
+    if (lenA > 1.0e-4f && lenB > 1.0e-4f)
+    {
+        float3 uA = dA / lenA;
+        float3 uB = dB / lenB;
+        if (lengthSq(cross(uA, uB)) < 1.0e-3f)
+        {
+            float t0 = dot(b0 - a0, uA);
+            float t1 = dot(b1 - a0, uA);
+            float lo = max(0.0f, min(t0, t1));
+            float hi = min(lenA, max(t0, t1));
+            if (hi > lo)
+            {
+                float3 offset = normalAB * separation;
+                addContact(bodyA, bodyB, contacts, contactCount, contactMidpoints, a0 + uA * lo, a0 + uA * lo + offset, featureKey | 0x100);
+                addContact(bodyA, bodyB, contacts, contactCount, contactMidpoints, a0 + uA * hi, a0 + uA * hi + offset, featureKey | 0x101);
+                return contactCount;
+            }
+        }
+    }
+
+    float3 xA, xB;
+    closestPointsOnSegments(a0, a1, b0, b1, xA, xB);
+    // Both points sit on their shape's furthest plane along the normal; keep
+    // the pair in line along it so the contact carries no sideways offset.
+    float3 mid = (xA + xB) * 0.5f;
+    xA = mid - normalAB * (separation * 0.5f);
+    xB = mid + normalAB * (separation * 0.5f);
+    addContact(bodyA, bodyB, contacts, contactCount, contactMidpoints, xA, xB, featureKey);
+    return contactCount;
+}
+
+// Point of `other` nearest to the cylinder's axis, and the axis point
+// nearest to it.
+inline void nearestToCylinderAxis(const CylinderShape& c, const Convex& other, float3& onAxis, float3& onOther)
+{
+    float3 a = c.center - c.axis * c.halfLength;
+    float3 b = c.center + c.axis * c.halfLength;
+    onAxis = closestPointOnSegment(a, b, other.center);
+    for (int i = 0; i < 3; ++i)
+    {
+        onOther = closestPointOnConvex(other, onAxis);
+        onAxis = closestPointOnSegment(a, b, onOther);
+    }
+}
+
+inline int collideConvexPair(Rigid* bodyA, Rigid* bodyB, const Convex& a, const Convex& b, Manifold::Contact* contacts, float3x3& basisOut)
+{
+    float3 delta = b.center - a.center;
+
+    // Flat faces: three per box, the caps of a cylinder. An earlier face
+    // keeps the contact unless a later one is clearly better, so a pair at
+    // rest does not swap its reference face from step to step.
+    const float faceBias = 5.0e-4f;
+    ConvexAxis bestFace{};
+    int faceCountA = a.cylinder ? 1 : 3;
+    int faceCountB = b.cylinder ? 1 : 3;
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        // Box faces before cylinder caps.
+        for (int i = 0; i < faceCountA; ++i)
+        {
+            if ((a.cylinder != 0) != (pass == 1))
+                continue;
+            float3 axis = a.cylinder ? a.cylinder->axis : a.box->axis[i];
+            if (!offerAxis(a, b, delta, axis, true, i, faceBias, bestFace))
+                return 0;
+        }
+        for (int i = 0; i < faceCountB; ++i)
+        {
+            if ((b.cylinder != 0) != (pass == 1))
+                continue;
+            float3 axis = b.cylinder ? b.cylinder->axis : b.box->axis[i];
+            if (!offerAxis(a, b, delta, axis, false, i, faceBias, bestFace))
+                return 0;
+        }
+    }
+    if (!bestFace.valid)
+        return 0;
+
+    // Edges, rims and sides.
+    ConvexAxis bestEdge{};
+    for (int i = 0; i < faceCountA; ++i)
+    {
+        float3 axisA = a.cylinder ? a.cylinder->axis : a.box->axis[i];
+        for (int j = 0; j < faceCountB; ++j)
+        {
+            float3 axisB = b.cylinder ? b.cylinder->axis : b.box->axis[j];
+            if (!offerAxis(a, b, delta, cross(axisA, axisB), false, -1, 0.0f, bestEdge))
+                return 0;
+        }
+    }
+    for (int side = 0; side < 2; ++side)
+    {
+        const Convex& shape = side == 0 ? a : b;
+        const Convex& other = side == 0 ? b : a;
+        if (!shape.cylinder)
+            continue;
+        float3 onAxis, onOther;
+        nearestToCylinderAxis(*shape.cylinder, other, onAxis, onOther);
+        float3 toOther = onOther - onAxis;
+        if (!offerAxis(a, b, delta, toOther, false, -1, 0.0f, bestEdge))
+            return 0;
+        // The same direction with its along-axis part removed: side by side.
+        float3 radial = toOther - shape.cylinder->axis * dot(toOther, shape.cylinder->axis);
+        if (!offerAxis(a, b, delta, radial, false, -1, 0.0f, bestEdge))
+            return 0;
+    }
+
+    ConvexAxis refined = bestEdge.valid && bestEdge.separation > bestFace.separation ? bestEdge : bestFace;
+    refineAxis(a, b, delta, refined.n, refined.separation);
+    if (refined.separation > 0.0f)
+        return 0;
+
+    const float edgeRelTol = 0.95f;
+    const float edgeAbsTol = 0.01f;
+    if (edgeRelTol * refined.separation > bestFace.separation + edgeAbsTol)
+    {
+        basisOut = orthonormal(-refined.n);
+        return buildEdgeManifold(bodyA, bodyB, a, b, refined.n, refined.separation, contacts);
+    }
+
+    basisOut = orthonormal(-bestFace.n);
+    const Convex& reference = bestFace.faceOfA ? a : b;
+    PlanarFace face = convexPlanarFace(reference, bestFace.faceIndex, bestFace.faceOfA ? bestFace.n : -bestFace.n);
+    int contactCount = buildPlanarManifold(bodyA, bodyB, a, b, bestFace.faceOfA, face, contacts);
+    if (contactCount > 0)
+        return contactCount;
+    // Nothing of the other shape lies over the face: the pair meets at an
+    // edge or a rim after all, along the refined direction and by no more
+    // than its overlap.
+    basisOut = orthonormal(-refined.n);
+    return buildEdgeManifold(bodyA, bodyB, a, b, refined.n, refined.separation, contacts);
+}
+
+inline bool thinStaticBoxTopFrame(const OBB& box, Rigid* roundBody, Rigid* boxBody, int& thinAxis, float& topSign, float3& normal)
 {
     if (boxBody->mass > 0.0f)
         return false;
@@ -970,183 +1519,120 @@ inline bool thinStaticBoxTopFrame(const OBB& box, Rigid* boxBody, int& thinAxis,
     if (box.half[thinAxis] * 4.0f > min(box.half[axisA], box.half[axisB]))
         return false;
 
-    topSign = dot(box.axis[thinAxis], float3{0.0f, 0.0f, 1.0f}) >= 0.0f ? 1.0f : -1.0f;
+    topSign = thinStaticBoxSide(box, thinAxis, roundBody, boxBody, roundBody->positionLin);
     normal = box.axis[thinAxis] * topSign;
     return true;
 }
 
-inline bool addThinStaticBoxTopCylinderContact(const OBB& box, Rigid* cylinder, Rigid* boxBody, bool cylinderIsA, int thinAxis, float topSign, float3 xCylinder, int featureKey, Manifold::Contact* contacts, int& contactCount, float3* contactMidpoints)
-{
-    float3 local = {
-        dot(xCylinder - box.center, box.axis[0]),
-        dot(xCylinder - box.center, box.axis[1]),
-        dot(xCylinder - box.center, box.axis[2])};
-    float signedDistance = local[thinAxis] * topSign - box.half[thinAxis];
-    if (signedDistance > COLLISION_MARGIN)
-        return false;
-
-    for (int axis = 0; axis < 3; ++axis)
-    {
-        if (axis == thinAxis)
-            continue;
-        if (local[axis] < -box.half[axis] - cylinder->shape.radius || local[axis] > box.half[axis] + cylinder->shape.radius)
-            return false;
-    }
-
-    local[thinAxis] = (box.half[thinAxis] + COLLISION_MARGIN) * topSign;
-    for (int axis = 0; axis < 3; ++axis)
-    {
-        if (axis != thinAxis)
-            local[axis] = clamp(local[axis], -box.half[axis], box.half[axis]);
-    }
-
-    float3 xBox = localToOBBWorld(box, local);
-    float3 xA = cylinderIsA ? xCylinder : xBox;
-    float3 xB = cylinderIsA ? xBox : xCylinder;
-    return addContact(cylinderIsA ? cylinder : boxBody, cylinderIsA ? boxBody : cylinder, contacts, contactCount, contactMidpoints, xA, xB, featureKey);
-}
-
-inline int collideThinStaticBoxTopCylinder(const OBB& box, Rigid* cylinder, Rigid* boxBody, bool cylinderIsA, Manifold::Contact* contacts, float3x3& basisOut)
+// A thin static box (a floor, a belt, a rail) holds a cylinder on one face
+// however deep the cylinder has sunk, so a fast one cannot pass through.
+// Returns -1 when that face is not touched and the general test should run.
+inline int collideThinStaticBoxTopCylinder(const OBB& box, const CylinderShape& shape, Rigid* cylinder, Rigid* boxBody, bool cylinderIsA, Manifold::Contact* contacts, float3x3& basisOut)
 {
     int thinAxis = 0;
     float topSign = 1.0f;
     float3 normal;
-    if (!thinStaticBoxTopFrame(box, boxBody, thinAxis, topSign, normal))
+    if (!thinStaticBoxTopFrame(box, cylinder, boxBody, thinAxis, topSign, normal))
+        return -1;
+
+    Convex cylinderConvex = makeConvex(0, &shape);
+    Convex boxConvex = makeConvex(&box, 0);
+    PlanarFace face = boxPlanarFace(box, thinAxis, normal);
+    if (dot(shape.center - face.center, normal) - convexExtent(cylinderConvex, normal) > 0.0f)
         return -1;
 
     float3 normalAB = cylinderIsA ? -normal : normal;
-    basisOut = orthonormal(-normalAB);
-
-    float3 axis = rotate(cylinder->positionAng, float3{0.0f, 0.0f, 1.0f});
-    float axisDot = dot(axis, normal);
-    int contactCount = 0;
-    float3 contactMidpoints[MAX_CONTACTS];
-
-    if (fabsf(axisDot) > 0.65f)
-    {
-        float axisSign = axisDot >= 0.0f ? 1.0f : -1.0f;
-        float3 capCenter = cylinder->positionLin - axis * (cylinder->shape.halfLength * axisSign);
-        float3 u = fabsf(axis.x) > fabsf(axis.z) ? normalize(float3{-axis.y, axis.x, 0.0f}) : normalize(float3{0.0f, -axis.z, axis.y});
-        float3 v = normalize(cross(axis, u));
-        float3 offsets[4] = {
-            u * cylinder->shape.radius,
-            -u * cylinder->shape.radius,
-            v * cylinder->shape.radius,
-            -v * cylinder->shape.radius};
-        for (int i = 0; i < 4; ++i)
-            addThinStaticBoxTopCylinderContact(box, cylinder, boxBody, cylinderIsA, thinAxis, topSign, capCenter + offsets[i], 0x05000000 | i, contacts, contactCount, contactMidpoints);
-    }
-    else
-    {
-        float3 radial = normal - axis * axisDot;
-        if (lengthSq(radial) < SAT_AXIS_EPSILON)
-            radial = normal;
-        radial = normalize(radial);
-
-        float3 a = cylinder->positionLin - axis * cylinder->shape.halfLength;
-        float3 b = cylinder->positionLin + axis * cylinder->shape.halfLength;
-        addThinStaticBoxTopCylinderContact(box, cylinder, boxBody, cylinderIsA, thinAxis, topSign, a - radial * cylinder->shape.radius, 0x05000100, contacts, contactCount, contactMidpoints);
-        addThinStaticBoxTopCylinderContact(box, cylinder, boxBody, cylinderIsA, thinAxis, topSign, b - radial * cylinder->shape.radius, 0x05000101, contacts, contactCount, contactMidpoints);
-    }
-
-    return contactCount > 0 ? contactCount : -1;
+    float3x3 basis = orthonormal(-normalAB);
+    int contactCount = cylinderIsA
+        ? buildPlanarManifold(cylinder, boxBody, cylinderConvex, boxConvex, false, face, contacts)
+        : buildPlanarManifold(boxBody, cylinder, boxConvex, cylinderConvex, true, face, contacts);
+    if (contactCount <= 0)
+        return -1;
+    basisOut = basis;
+    return contactCount;
 }
 
 inline int collideCylinderBox(Rigid* cylinder, Rigid* boxBody, bool cylinderIsA, Manifold::Contact* contacts, float3x3& basisOut)
 {
     OBB box = makeOBB(boxBody);
-    int topContactCount = collideThinStaticBoxTopCylinder(box, cylinder, boxBody, cylinderIsA, contacts, basisOut);
+    CylinderShape shape = makeCylinderShape(cylinder);
+    int topContactCount = collideThinStaticBoxTopCylinder(box, shape, cylinder, boxBody, cylinderIsA, contacts, basisOut);
     if (topContactCount >= 0)
         return topContactCount;
 
-    return collideBoxes(cylinderIsA ? cylinder : boxBody, cylinderIsA ? boxBody : cylinder, contacts, basisOut);
+    Convex cylinderConvex = makeConvex(0, &shape);
+    Convex boxConvex = makeConvex(&box, 0);
+    if (cylinderIsA)
+        return collideConvexPair(cylinder, boxBody, cylinderConvex, boxConvex, contacts, basisOut);
+    return collideConvexPair(boxBody, cylinder, boxConvex, cylinderConvex, contacts, basisOut);
 }
 
+// A sphere, or the nearest part of a capsule, against the cylinder's real
+// surface: flat on a cap, round on the side, and a point on a rim.
 inline int collideCylinderRound(Rigid* cylinder, Rigid* roundBody, bool cylinderIsA, Manifold::Contact* contacts, float3x3& basisOut)
 {
+    CylinderShape shape = makeCylinderShape(cylinder);
     float3 cylA, cylB;
     cylinderSegment(cylinder, cylA, cylB);
     float3 roundA, roundB;
     capsuleSegment(roundBody, roundA, roundB);
-    float3 centerCylinder;
-    float3 centerRound;
-    closestPointsOnSegments(cylA, cylB, roundA, roundB, centerCylinder, centerRound);
+    float3 onAxis;
+    float3 roundCenter;
+    closestPointsOnSegments(cylA, cylB, roundA, roundB, onAxis, roundCenter);
 
-    if (cylinderIsA)
-        return addRoundContact(cylinder, roundBody, centerCylinder, cylinder->shape.radius, centerRound, roundBody->shape.radius, 0x07000000, contacts, basisOut);
-    return addRoundContact(roundBody, cylinder, centerRound, roundBody->shape.radius, centerCylinder, cylinder->shape.radius, 0x07000000, contacts, basisOut);
-}
+    float roundRadius = roundBody->shape.radius;
+    float3 d = roundCenter - shape.center;
+    float t = dot(d, shape.axis);
+    float3 radial = d - shape.axis * t;
+    float radialLen = length(radial);
 
-inline int addCylinderCapContacts(Rigid* bodyA, Rigid* bodyB, float3 normalAB, float3 capA, float3 capB, float radius, Manifold::Contact* contacts, float3x3& basisOut)
-{
+    float3 normal; // from the cylinder to the round body
+    float3 xCylinder;
+    bool insideSide = radialLen <= shape.radius;
+    bool insideCaps = fabsf(t) <= shape.halfLength;
+    if (insideSide && insideCaps)
+    {
+        float3 radialDir = radialLen > 1.0e-6f ? radial / radialLen : orthonormal(shape.axis)[1];
+        if (shape.radius - radialLen < shape.halfLength - fabsf(t))
+        {
+            normal = radialDir;
+            xCylinder = shape.center + shape.axis * t + radialDir * shape.radius;
+        }
+        else
+        {
+            normal = shape.axis * (t >= 0.0f ? 1.0f : -1.0f);
+            xCylinder = shape.center + radial + normal * shape.halfLength;
+        }
+    }
+    else
+    {
+        xCylinder = closestPointOnCylinder(shape, roundCenter);
+        float3 gap = roundCenter - xCylinder;
+        float distSq = lengthSq(gap);
+        if (distSq > roundRadius * roundRadius)
+            return 0;
+        if (distSq <= SAT_AXIS_EPSILON)
+            return 0;
+        normal = gap / sqrtf(distSq);
+    }
+
+    float3 xRound = roundCenter - normal * roundRadius;
+    float3 normalAB = cylinderIsA ? normal : -normal;
     basisOut = orthonormal(-normalAB);
     int contactCount = 0;
     float3 contactMidpoints[MAX_CONTACTS];
-    float3 u = fabsf(normalAB.x) > fabsf(normalAB.z) ? normalize(float3{-normalAB.y, normalAB.x, 0.0f}) : normalize(float3{0.0f, -normalAB.z, normalAB.y});
-    float3 v = normalize(cross(normalAB, u));
-    float3 offsets[4] = {u * radius, -u * radius, v * radius, -v * radius};
-    for (int i = 0; i < 4; ++i)
-        addContact(bodyA, bodyB, contacts, contactCount, contactMidpoints, capA + offsets[i], capB + offsets[i], 0x06000000 | i);
+    if (cylinderIsA)
+        addContact(cylinder, roundBody, contacts, contactCount, contactMidpoints, xCylinder, xRound, 0x07000000 | MANIFOLD_FEATURE_ROLLING);
+    else
+        addContact(roundBody, cylinder, contacts, contactCount, contactMidpoints, xRound, xCylinder, 0x07000000 | MANIFOLD_FEATURE_ROLLING);
     return contactCount;
 }
 
 inline int collideCylinders(Rigid* bodyA, Rigid* bodyB, Manifold::Contact* contacts, float3x3& basisOut)
 {
-    float3 axisA = rotate(bodyA->positionAng, float3{0.0f, 0.0f, 1.0f});
-    float3 axisB = rotate(bodyB->positionAng, float3{0.0f, 0.0f, 1.0f});
-    float parallel = dot(axisA, axisB);
-    float3 delta = bodyB->positionLin - bodyA->positionLin;
-
-    if (fabsf(parallel) > 0.95f)
-    {
-        if (parallel < 0.0f)
-            axisB = -axisB;
-
-        float axial = dot(delta, axisA);
-        float3 radial = delta - axisA * axial;
-        float radialLenSq = lengthSq(radial);
-        float radiusSum = bodyA->shape.radius + bodyB->shape.radius;
-        if (radialLenSq > radiusSum * radiusSum)
-            return 0;
-
-        float axialOverlap = bodyA->shape.halfLength + bodyB->shape.halfLength - fabsf(axial);
-        if (axialOverlap < -COLLISION_MARGIN)
-            return 0;
-
-        if (fabsf(axial) > (bodyA->shape.halfLength + bodyB->shape.halfLength) * 0.5f)
-        {
-            float side = axial >= 0.0f ? 1.0f : -1.0f;
-            float3 normalAB = axisA * side;
-            float3 capA = bodyA->positionLin + normalAB * bodyA->shape.halfLength;
-            float3 capB = bodyB->positionLin - normalAB * bodyB->shape.halfLength;
-            return addCylinderCapContacts(bodyA, bodyB, normalAB, capA, capB, min(bodyA->shape.radius, bodyB->shape.radius) * 0.85f, contacts, basisOut);
-        }
-
-        float3 normalAB = radialLenSq > SAT_AXIS_EPSILON ? radial / sqrtf(radialLenSq) : orthonormal(axisA)[1];
-        basisOut = orthonormal(-normalAB);
-        int contactCount = 0;
-        float3 contactMidpoints[MAX_CONTACTS];
-        float lo = max(-bodyA->shape.halfLength, axial - bodyB->shape.halfLength);
-        float hi = min(bodyA->shape.halfLength, axial + bodyB->shape.halfLength);
-        float values[2] = {lo, hi};
-        for (int i = 0; i < 2; ++i)
-        {
-            float tA = values[i];
-            float tB = tA - axial;
-            float3 xA = bodyA->positionLin + axisA * tA + normalAB * bodyA->shape.radius;
-            float3 xB = bodyB->positionLin + axisA * tB - normalAB * bodyB->shape.radius;
-            addContact(bodyA, bodyB, contacts, contactCount, contactMidpoints, xA, xB, 0x06000100 | i);
-        }
-        return contactCount;
-    }
-
-    float3 a0, a1, b0, b1;
-    cylinderSegment(bodyA, a0, a1);
-    cylinderSegment(bodyB, b0, b1);
-    float3 centerA;
-    float3 centerB;
-    closestPointsOnSegments(a0, a1, b0, b1, centerA, centerB);
-    return addRoundContact(bodyA, bodyB, centerA, bodyA->shape.radius, centerB, bodyB->shape.radius, 0x06000200, contacts, basisOut);
+    CylinderShape shapeA = makeCylinderShape(bodyA);
+    CylinderShape shapeB = makeCylinderShape(bodyB);
+    return collideConvexPair(bodyA, bodyB, makeConvex(0, &shapeA), makeConvex(0, &shapeB), contacts, basisOut);
 }
 
 } // namespace

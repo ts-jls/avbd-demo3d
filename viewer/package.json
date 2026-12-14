@@ -29,7 +29,12 @@
     "check:sphere-friction:cpu": "node scripts/sphere-friction-check.mjs --exe C:\\code\\avbd-demo3d\\build-webgpu-dawn-nmake3\\avbd_headless_server.exe --backend cpu",
     "check:tilt-ramp": "node scripts/tilt-ramp-check.mjs --exe C:\\code\\avbd-demo3d\\build-webgpu-dawn-nmake3\\avbd_headless_server.exe --backend webgpu-avbd",
     "check:tilt-ramp:cpu": "node scripts/tilt-ramp-check.mjs --exe C:\\code\\avbd-demo3d\\build-webgpu-dawn-nmake3\\avbd_headless_server.exe --backend cpu",
-    "benchmark:gpu-avbd-compare": "node scripts/native-backend-compare.mjs --exe C:\\code\\avbd-demo3d\\build-webgpu-dawn-nmake3\\avbd_headless_server.exe --frames 120 --scenes \"Pyramid,Rope,Soft Body\" --backend webgpu-avbd --assert-max-position-error 0.05 --assert-rms-position-error 0.02 --assert-max-rotation-error 0.05 --assert-no-webgpu-fallbacks true"
+    "check:moving-surface": "node scripts/moving-surface-check.mjs --exe C:\\code\\avbd-demo3d\\build-webgpu-dawn-nmake3\\avbd_headless_server.exe --backend webgpu-avbd",
+    "check:moving-surface:cpu": "node scripts/moving-surface-check.mjs --exe C:\\code\\avbd-demo3d\\build-webgpu-dawn-nmake3\\avbd_headless_server.exe --backend cpu",
+    "check:pile-settle": "node scripts/pile-settle-check.mjs --exe C:\\code\\avbd-demo3d\\build-webgpu-dawn-nmake3\\avbd_headless_server.exe --backend webgpu-avbd",
+    "check:pile-settle:cpu": "node scripts/pile-settle-check.mjs --exe C:\\code\\avbd-demo3d\\build-webgpu-dawn-nmake3\\avbd_headless_server.exe --backend cpu",
+    "check:pyramid-rest": "node scripts/pyramid-rest-check.mjs --exe C:\\code\\avbd-demo3d\\build-webgpu-dawn-nmake3\\avbd_headless_server.exe",
+    "benchmark:gpu-avbd-compare": "node scripts/native-backend-compare.mjs --exe C:\\code\\avbd-demo3d\\build-webgpu-dawn-nmake3\\avbd_headless_server.exe --frames 120 --scenes \"Rope,Soft Body\" --backend webgpu-avbd --assert-max-position-error 0.05 --assert-rms-position-error 0.02 --assert-max-rotation-error 0.05 --assert-no-webgpu-fallbacks true"
   },
   "dependencies": {
     "three": "^0.165.0",
