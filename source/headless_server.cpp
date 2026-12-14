@@ -602,7 +602,7 @@ bool isPhysicsBackendCommand(const SimulationCommand &command)
     return name == "physicsbackend" || name == "setphysicsbackend";
 }
 
-int runBenchmark(const char *scene, int frames, int warmupFrames, bool resetAfterWarmup, bool noStream, uint16_t port, const char *physicsBackend, bool collisionOnly, int iterations, bool hasGravityOverride, float gravityOverride, const char *broadphase)
+int runBenchmark(const char *scene, int frames, int warmupFrames, bool resetAfterWarmup, bool noStream, uint16_t port, const char *physicsBackend, bool collisionOnly, int iterations, bool hasGravityOverride, float gravityOverride, const char *broadphase, bool frictionlessSpheres)
 {
     if (frames <= 0)
         frames = 600;
@@ -624,12 +624,14 @@ int runBenchmark(const char *scene, int frames, int warmupFrames, bool resetAfte
     applyBroadphaseMode(host.solver(), broadphase);
     if (iterations > 0)
         host.solver().iterations = iterations;
+    if (frictionlessSpheres)
+        host.solver().sphereContactFriction = false;
     if (hasGravityOverride)
         host.solver().gravity = gravityOverride;
     host.solver().world.syncFromLegacy(host.solver());
     ViewerBridge bridge;
-    if (!noStream)
-        bridge.start(port);
+    if (!noStream && !bridge.start(port))
+        std::fprintf(stderr, "%s; benchmarking without the bridge\n", bridge.statusText());
 
     RunningStat frameMs;
     RunningStat physicsMs;
@@ -833,6 +835,8 @@ int runBenchmark(const char *scene, int frames, int warmupFrames, bool resetAfte
     out << "\"avbdGpuBodies\":" << avbdStats.bodies << ",";
     out << "\"avbdGpuContacts\":" << avbdStats.contacts << ",";
     out << "\"avbdGpuSpherePairs\":" << avbdStats.spherePairs << ",";
+    out << "\"avbdGpuManifoldPairs\":" << avbdStats.manifoldPairs << ",";
+    out << "\"avbdGpuManifoldPairsTouching\":" << avbdStats.manifoldPairsTouching << ",";
     out << "\"avbdGpuJoints\":" << avbdStats.joints << ",";
     out << "\"avbdGpuSprings\":" << avbdStats.springs << ",";
     out << "\"avbdGpuColors\":" << avbdStats.colors << ",";
@@ -974,7 +978,7 @@ int main(int argc, char **argv)
         tickRate = 60.0;
 
     if (benchmarkScene || benchmarkFrames > 0)
-        return runBenchmark(benchmarkScene ? benchmarkScene : scene, benchmarkFrames, benchmarkWarmupFrames, resetAfterWarmup, noStream, port, physicsBackend, collisionOnly, iterations, hasGravityOverride, gravityOverride, broadphase);
+        return runBenchmark(benchmarkScene ? benchmarkScene : scene, benchmarkFrames, benchmarkWarmupFrames, resetAfterWarmup, noStream, port, physicsBackend, collisionOnly, iterations, hasGravityOverride, gravityOverride, broadphase, hasFlag(argc, argv, "--frictionless-spheres"));
     if (compareScene || compareFrames > 0)
         return runBackendComparison(compareScene ? compareScene : scene, compareFrames, compareBackend ? compareBackend : physicsBackend, iterations);
 
@@ -994,12 +998,20 @@ int main(int argc, char **argv)
     applyBroadphaseMode(host.solver(), broadphase);
     if (iterations > 0)
         host.solver().iterations = iterations;
+    if (hasFlag(argc, argv, "--frictionless-spheres"))
+        host.solver().sphereContactFriction = false;
     if (hasGravityOverride)
         host.solver().gravity = gravityOverride;
 
     ViewerBridge bridge;
-    if (!noStream)
-        bridge.start(port);
+    if (!noStream && !bridge.start(port))
+    {
+        // Simulating with no way for a viewer to connect is never what was
+        // asked for; the usual cause is another server already on the port.
+        std::fprintf(stderr, "%s\nUse --port <n> to pick another port, or --no-stream to run without the bridge.\n", bridge.statusText());
+        bridge.stop();
+        return 1;
+    }
 
     std::printf("AVBD headless server\n");
     std::printf("Scene: %s\n", host.currentSceneName());
@@ -1016,12 +1028,29 @@ int main(int argc, char **argv)
     auto lastMetricsPrint = Clock::now();
     int statusFrame = 0;
     int tickOverruns = 0;
+    // Bumped whenever the world may have changed, so a paused simulation
+    // stops re-serializing an identical snapshot every tick.
+    uint64_t worldVersion = 1;
+
+#ifdef _WIN32
+    // The default 15.6 ms scheduler quantum makes sleep_until overshoot a
+    // 16.7 ms tick by up to a whole quantum.
+    // --coarse-timer keeps the old sleep_until path for comparison.
+    HANDLE tickTimer = hasFlag(argc, argv, "--coarse-timer")
+                           ? nullptr
+                           : CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+#endif
+    // How late each tick woke relative to its deadline, per metrics interval.
+    double tickLateSumMs = 0.0;
+    double tickLateMaxMs = 0.0;
+    int tickLateCount = 0;
 
     while (running)
     {
         SimulationCommand command;
         while (bridge.pollCommand(command))
         {
+            worldVersion++;
             if (isPhysicsBackendCommand(command))
             {
                 if (!command.stringValue.empty())
@@ -1032,13 +1061,16 @@ int main(int argc, char **argv)
         }
 
         if (!host.isPaused())
+        {
             host.stepFrame();
+            worldVersion++;
+        }
 
         if (!noStream)
         {
             for (const std::string &message : host.takeOutboundMessages())
                 bridge.broadcastText(message);
-            bridge.broadcastSnapshot(host.world(), host.currentSceneName(), host.nextSnapshotFrame());
+            bridge.broadcastSnapshot(host.world(), host.currentSceneName(), host.nextSnapshotFrame(), worldVersion);
             if ((statusFrame++ % 30) == 0)
             {
                 std::string metrics = combinedMetricsText(host, bridge, tickOverruns);
@@ -1053,7 +1085,7 @@ int main(int argc, char **argv)
             if (elapsed >= metricsInterval)
             {
                 ViewerBridgeStats bridgeStats = bridge.statsSnapshot();
-                std::printf("Metrics: scene=\"%s\" physics=%.2fms simWorld=%.2fms serialize=%.2fms send=%.2fms snapshot=%.1fKB clients=%d overruns=%d\n",
+                std::printf("Metrics: scene=\"%s\" physics=%.2fms simWorld=%.2fms serialize=%.2fms send=%.2fms snapshot=%.1fKB clients=%d overruns=%d tickLateAvg=%.2fms tickLateMax=%.2fms\n",
                             host.currentSceneName(),
                             host.lastPhysicsMs(),
                             host.solver().stats.simWorldSyncMs,
@@ -1061,13 +1093,39 @@ int main(int argc, char **argv)
                             bridgeStats.lastSendMs,
                             (double)bridgeStats.lastSnapshotBytes / 1024.0,
                             bridgeStats.clients,
-                            tickOverruns);
+                            tickOverruns,
+                            tickLateCount > 0 ? tickLateSumMs / tickLateCount : 0.0,
+                            tickLateMaxMs);
+                tickLateSumMs = 0.0;
+                tickLateMaxMs = 0.0;
+                tickLateCount = 0;
                 lastMetricsPrint = now;
             }
         }
 
         nextTick += std::chrono::duration_cast<Clock::duration>(tick);
+#ifdef _WIN32
+        if (tickTimer != nullptr)
+        {
+            auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(nextTick - Clock::now()).count();
+            if (remaining > 0)
+            {
+                LARGE_INTEGER due;
+                due.QuadPart = -(remaining / 100); // relative, 100 ns units
+                if (SetWaitableTimer(tickTimer, &due, 0, nullptr, nullptr, FALSE))
+                    WaitForSingleObject(tickTimer, INFINITE);
+            }
+        }
+        else
+#endif
         std::this_thread::sleep_until(nextTick);
+        {
+            double lateMs = std::chrono::duration<double, std::milli>(Clock::now() - nextTick).count();
+            tickLateSumMs += lateMs;
+            if (lateMs > tickLateMaxMs)
+                tickLateMaxMs = lateMs;
+            tickLateCount++;
+        }
         if (Clock::now() > nextTick + std::chrono::milliseconds(250))
         {
             tickOverruns++;
@@ -1075,6 +1133,10 @@ int main(int argc, char **argv)
         }
     }
 
+#ifdef _WIN32
+    if (tickTimer != nullptr)
+        CloseHandle(tickTimer);
+#endif
     bridge.stop();
     std::printf("Shutdown complete.\n");
     return 0;

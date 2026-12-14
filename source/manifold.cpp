@@ -13,20 +13,23 @@
 
 namespace
 {
-bool isRoundShape(const Rigid *body)
+// A sphere's or capsule's contact point is wherever the normal meets its
+// surface. A cylinder's is a fixed point of the body for the length of a step.
+bool rollingContact(const Rigid *bodyA, const Rigid *bodyB, int featureKey)
 {
-    return body->shape.type == RIGID_SHAPE_SPHERE
-        || body->shape.type == RIGID_SHAPE_CAPSULE
-        || body->shape.type == RIGID_SHAPE_CYLINDER;
+    if (bodyA->shape.type == RIGID_SHAPE_SPHERE || bodyA->shape.type == RIGID_SHAPE_CAPSULE
+        || bodyB->shape.type == RIGID_SHAPE_SPHERE || bodyB->shape.type == RIGID_SHAPE_CAPSULE)
+        return true;
+    bool cylinder = bodyA->shape.type == RIGID_SHAPE_CYLINDER || bodyB->shape.type == RIGID_SHAPE_CYLINDER;
+    return cylinder && (featureKey & MANIFOLD_FEATURE_ROLLING) != 0;
 }
 
-bool isCylinderCapContact(int featureKey)
-{
-    return (featureKey & 0xFFFFFF00) == 0x05000000
-        || (featureKey & 0xFFFFFF00) == 0x06000000;
-}
-
-float3 contactOffsetWorld(Rigid *body, float3 localOffset, const float3x3 &basis, bool bodyA, int featureKey)
+// `stepStart` gives a cylinder's rolling contact (its side or a rim) the
+// offset it had when the step began. The contact point belongs to the place
+// where the surfaces meet, not to the turning body: carried round with the
+// body, the normal force would land behind a rolling cylinder's centre and
+// spin it faster every step.
+float3 contactOffsetWorld(Rigid *body, float3 localOffset, const float3x3 &basis, bool bodyA, bool stepStart = false)
 {
     if (body->shape.type == RIGID_SHAPE_SPHERE)
         return basis[0] * (bodyA ? -body->shape.radius : body->shape.radius);
@@ -42,51 +45,15 @@ float3 contactOffsetWorld(Rigid *body, float3 localOffset, const float3x3 &basis
         float3 centerOffset = axis * centerZ;
         return centerOffset + normal * (bodyA ? -body->shape.radius : body->shape.radius);
     }
-    if (body->shape.type == RIGID_SHAPE_CYLINDER)
-    {
-        float3 supportDirWorld = basis[0] * (bodyA ? -1.0f : 1.0f);
-        float3 supportDirLocal = rotate(conjugate(body->positionAng), supportDirWorld);
-        float storedRadialLen = sqrtf(localOffset.x * localOffset.x + localOffset.y * localOffset.y);
-
-        if (isCylinderCapContact(featureKey))
-        {
-            float3 local = {0.0f, 0.0f, 0.0f};
-            if (storedRadialLen > 1.0e-6f)
-            {
-                local.x = localOffset.x / storedRadialLen * body->shape.radius;
-                local.y = localOffset.y / storedRadialLen * body->shape.radius;
-            }
-
-            float capSign = fabsf(localOffset.z) > 1.0e-6f
-                ? (localOffset.z >= 0.0f ? 1.0f : -1.0f)
-                : (supportDirLocal.z >= 0.0f ? 1.0f : -1.0f);
-            local.z = body->shape.halfLength * capSign;
-            return rotate(body->positionAng, local);
-        }
-
-        float radialLen = sqrtf(supportDirLocal.x * supportDirLocal.x + supportDirLocal.y * supportDirLocal.y);
-
-        float z = fabsf(supportDirLocal.z) > 0.15f
-            ? (supportDirLocal.z >= 0.0f ? body->shape.halfLength : -body->shape.halfLength)
-            : clamp(localOffset.z, -body->shape.halfLength, body->shape.halfLength);
-
-        float3 local = {0.0f, 0.0f, z};
-        if (radialLen > 1.0e-6f)
-        {
-            local.x = supportDirLocal.x / radialLen * body->shape.radius;
-            local.y = supportDirLocal.y / radialLen * body->shape.radius;
-        }
-        else
-        {
-            if (storedRadialLen > 1.0e-6f)
-            {
-                local.x = localOffset.x / storedRadialLen * body->shape.radius;
-                local.y = localOffset.y / storedRadialLen * body->shape.radius;
-            }
-        }
-        return rotate(body->positionAng, local);
-    }
+    if (stepStart && body->shape.type == RIGID_SHAPE_CYLINDER)
+        return rotate(body->initialAng, localOffset);
     return rotate(body->positionAng, localOffset);
+}
+
+bool cylinderRollingContact(const Rigid *bodyA, const Rigid *bodyB, int featureKey)
+{
+    return (featureKey & MANIFOLD_FEATURE_ROLLING) != 0
+        && (bodyA->shape.type == RIGID_SHAPE_CYLINDER || bodyB->shape.type == RIGID_SHAPE_CYLINDER);
 }
 }
 
@@ -101,8 +68,19 @@ bool Manifold::initialize()
 {
     // Compute friction
     friction = sqrtf(bodyA->friction * bodyB->friction);
-    if (bodyA->shape.type == RIGID_SHAPE_SPHERE || bodyB->shape.type == RIGID_SHAPE_SPHERE)
+    bool sphereContact = bodyA->shape.type == RIGID_SHAPE_SPHERE || bodyB->shape.type == RIGID_SHAPE_SPHERE;
+    if (sphereContact && !solver->sphereContactFriction)
         friction = 0.0f;
+    // Sphere contacts with friction carry their tangential stiffness from
+    // frame to frame but not the friction force. Stiffness can only resist
+    // this step's sliding. A remembered force keeps pushing after a hard
+    // impact has changed the motion, and with contact forces hundreds of
+    // times a light sphere's weight that throws it out of the pile.
+    bool carryFriction = sphereContact && solver->sphereContactFriction;
+
+    // A running surface (conveyor belt) carries the contact along with it.
+    float3 surfaceVelocity = rotate(bodyA->positionAng, bodyA->surfaceVelocity) - rotate(bodyB->positionAng, bodyB->surfaceVelocity);
+    bool movingSurface = lengthSq(surfaceVelocity) > 0.0f;
 
     // Compute new contacts
     Contact newContacts[8] = {0};
@@ -120,8 +98,14 @@ bool Manifold::initialize()
         newNumContacts = collide(bodyA, bodyB, newContacts, basis);
     }
 
+    surfaceShift = float3{0, 0, 0};
+    if (movingSurface)
+    {
+        surfaceShift = basis * surfaceVelocity * solver->dt;
+        surfaceShift[0] = 0.0f;
+    }
+
     // Merge old contact data with new contacts
-    bool refreshContactLocations = isRoundShape(bodyA) || isRoundShape(bodyB);
     for (int i = 0; i < newNumContacts; i++)
     {
         for (int j = 0; j < numContacts; j++)
@@ -130,21 +114,36 @@ bool Manifold::initialize()
             {
                 float3 newRA = newContacts[i].rA;
                 float3 newRB = newContacts[i].rB;
+                bool refreshContactLocations = rollingContact(bodyA, bodyB, newContacts[i].feature.key);
                 newContacts[i] = contacts[j];
 
-                // If no static friction in last frame, use the new contact point locations
-                if (refreshContactLocations || !contacts[j].stick)
+                // If no static friction in last frame, use the new contact point locations.
+                // On a running surface the old locations are a step behind
+                // even when the contact sticks, so they are never kept.
+                if (refreshContactLocations || movingSurface || !contacts[j].stick)
                 {
                     newContacts[i].rA = newRA;
                     newContacts[i].rB = newRB;
                 }
-                if (refreshContactLocations)
+                if (carryFriction)
                 {
                     newContacts[i].lambda[1] = 0.0f;
                     newContacts[i].lambda[2] = 0.0f;
-                    newContacts[i].penalty[1] = PENALTY_MIN;
-                    newContacts[i].penalty[2] = PENALTY_MIN;
                     newContacts[i].stick = false;
+                }
+                else if (refreshContactLocations)
+                {
+                    // A cylinder's side or rim keeps its tangential stiffness
+                    // and drops the friction force, as a sphere does: a
+                    // remembered force goes on pushing a body that rolls.
+                    newContacts[i].lambda[1] = 0.0f;
+                    newContacts[i].lambda[2] = 0.0f;
+                    newContacts[i].stick = false;
+                    if (bodyA->shape.type == RIGID_SHAPE_CAPSULE || bodyB->shape.type == RIGID_SHAPE_CAPSULE)
+                    {
+                        newContacts[i].penalty[1] = PENALTY_MIN;
+                        newContacts[i].penalty[2] = PENALTY_MIN;
+                    }
                 }
                 break;
             }
@@ -160,8 +159,8 @@ bool Manifold::initialize()
     for (int i = 0; i < numContacts; i++)
     {
         // Error at q-
-        float3 xA = bodyA->positionLin + contactOffsetWorld(bodyA, contacts[i].rA, basis, true, contacts[i].feature.key);
-        float3 xB = bodyB->positionLin + contactOffsetWorld(bodyB, contacts[i].rB, basis, false, contacts[i].feature.key);
+        float3 xA = bodyA->positionLin + contactOffsetWorld(bodyA, contacts[i].rA, basis, true);
+        float3 xB = bodyB->positionLin + contactOffsetWorld(bodyB, contacts[i].rB, basis, false);
         contacts[i].C0 = basis * (xA - xB) + float3{COLLISION_MARGIN, 0, 0};
 
         // Warmstart the dual variables and penalty parameters (Eq. 19)
@@ -182,8 +181,9 @@ void Manifold::updatePrimal(Rigid *body, float alpha, float3x3 &lhsLin, float3x3
 
     for (int i = 0; i < numContacts; i++)
     {
-        float3 rAWorld = contactOffsetWorld(bodyA, contacts[i].rA, basis, true, contacts[i].feature.key);
-        float3 rBWorld = contactOffsetWorld(bodyB, contacts[i].rB, basis, false, contacts[i].feature.key);
+        bool stepStart = cylinderRollingContact(bodyA, bodyB, contacts[i].feature.key);
+        float3 rAWorld = contactOffsetWorld(bodyA, contacts[i].rA, basis, true, stepStart);
+        float3 rBWorld = contactOffsetWorld(bodyB, contacts[i].rB, basis, false, stepStart);
 
         // Compute the Taylor series approximation of the constraint function C(x) (Sec 4)
         float3x3 jALin = basis;
@@ -192,7 +192,7 @@ void Manifold::updatePrimal(Rigid *body, float alpha, float3x3 &lhsLin, float3x3
         float3x3 jBAng = float3x3{cross(rBWorld, jBLin[0]), cross(rBWorld, jBLin[1]), cross(rBWorld, jBLin[2])};
 
         float3x3 K = diagonal(contacts[i].penalty.x, contacts[i].penalty.y, contacts[i].penalty.z);
-        float3 C = contacts[i].C0 * (1 - alpha) + jALin * dqALin + jBLin * dqBLin + jAAng * dqAAng + jBAng * dqBAng;
+        float3 C = contacts[i].C0 * (1 - alpha) + jALin * dqALin + jBLin * dqBLin + jAAng * dqAAng + jBAng * dqBAng + surfaceShift;
 
         // Compute force
         float3 F = K * C + contacts[i].lambda;
@@ -207,6 +207,17 @@ void Manifold::updatePrimal(Rigid *body, float alpha, float3x3 &lhsLin, float3x3
         {
             F[1] *= bounds / frictionScale;
             F[2] *= bounds / frictionScale;
+
+            // A sliding contact's friction force is capped at the cone, so
+            // its stiffness is the capped force over the same displacement.
+            // Stamping the full penalty would resist the very motion that the
+            // capped force is meant to produce, and kinetic friction all but
+            // vanishes once the penalty has grown. PENALTY_MIN stays as the
+            // floor it has always been.
+            float slide = bounds / frictionScale;
+            K = diagonal(contacts[i].penalty.x,
+                         max(contacts[i].penalty.y * slide, min(contacts[i].penalty.y, PENALTY_MIN)),
+                         max(contacts[i].penalty.z * slide, min(contacts[i].penalty.z, PENALTY_MIN)));
         }
 
         // Choose jacobian depending on input body
@@ -237,8 +248,9 @@ void Manifold::updateDual(float alpha)
 
     for (int i = 0; i < numContacts; i++)
     {
-        float3 rAWorld = contactOffsetWorld(bodyA, contacts[i].rA, basis, true, contacts[i].feature.key);
-        float3 rBWorld = contactOffsetWorld(bodyB, contacts[i].rB, basis, false, contacts[i].feature.key);
+        bool stepStart = cylinderRollingContact(bodyA, bodyB, contacts[i].feature.key);
+        float3 rAWorld = contactOffsetWorld(bodyA, contacts[i].rA, basis, true, stepStart);
+        float3 rBWorld = contactOffsetWorld(bodyB, contacts[i].rB, basis, false, stepStart);
 
         // Compute the Taylor series approximation of the constraint function C(x) (Sec 4)
         float3x3 jALin = basis;
@@ -247,7 +259,7 @@ void Manifold::updateDual(float alpha)
         float3x3 jBAng = float3x3{cross(rBWorld, jBLin[0]), cross(rBWorld, jBLin[1]), cross(rBWorld, jBLin[2])};
 
         float3x3 K = diagonal(contacts[i].penalty.x, contacts[i].penalty.y, contacts[i].penalty.z);
-        float3 C = contacts[i].C0 * (1 - alpha) + jALin * dqALin + jBLin * dqBLin + jAAng * dqAAng + jBAng * dqBAng;
+        float3 C = contacts[i].C0 * (1 - alpha) + jALin * dqALin + jBLin * dqBLin + jAAng * dqAAng + jBAng * dqBAng + surfaceShift;
 
         // Compute force
         float3 F = K * C + contacts[i].lambda;
@@ -275,6 +287,12 @@ void Manifold::updateDual(float alpha)
             contacts[i].penalty[1] = min(contacts[i].penalty[1] + solver->betaLin * fabsf(C[1]), PENALTY_MAX);
             contacts[i].penalty[2] = min(contacts[i].penalty[2] + solver->betaLin * fabsf(C[2]), PENALTY_MAX);
             contacts[i].stick = length(float2{C[1], C[2]}) < STICK_THRESH;
+        }
+        else
+        {
+            // Sliding. A contact that stuck earlier must let go of the place
+            // it stuck at, or that place pulls on it for as long as it slides.
+            contacts[i].stick = false;
         }
     }
 }

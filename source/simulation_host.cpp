@@ -15,6 +15,7 @@
 
 #include <chrono>
 #include <cctype>
+#include <cmath>
 #include <iomanip>
 #include <sstream>
 
@@ -108,6 +109,7 @@ bool &SimulationHost::pausedRef()
 void SimulationHost::stepFrame()
 {
     auto begin = std::chrono::high_resolution_clock::now();
+    solverInstance.advanceControls();
     solverInstance.step();
     auto end = std::chrono::high_resolution_clock::now();
     lastStepMs = elapsedMs(begin, end);
@@ -172,15 +174,57 @@ bool SimulationHost::applyCommand(const SimulationCommand &command)
     {
         if (!command.hasNumber)
             return false;
-        solverInstance.dt = (float)command.numberValue;
+        // A zero, negative or non-finite step divides by zero in the solver
+        // and poisons every body; a huge one explodes the scene.
+        float dt = (float)command.numberValue;
+        if (!std::isfinite(dt) || dt < 1.0e-4f || dt > 0.1f)
+            return false;
+        solverInstance.dt = dt;
         return true;
     }
     if (name == "setgravity" || name == "gravity")
     {
         if (!command.hasNumber)
             return false;
+        if (!std::isfinite((float)command.numberValue))
+            return false;
         solverInstance.gravity = (float)command.numberValue;
         return true;
+    }
+    if (name == "setrampangle" || name == "rampangle")
+    {
+        // Degrees; only scenes with a tilting surface accept it.
+        if (!command.hasNumber)
+            return false;
+        return solverInstance.setTiltTargetDegrees((float)command.numberValue);
+    }
+    if (name == "setbeltspeed" || name == "beltspeed")
+    {
+        // Metres per second; only scenes with a belt accept it.
+        if (!command.hasNumber)
+            return false;
+        return solverInstance.setBeltSpeed((float)command.numberValue);
+    }
+    if (name == "setvibrationamplitude" || name == "vibrationamplitude")
+    {
+        // Metres; only scenes with a vibrating pan accept it.
+        if (!command.hasNumber)
+            return false;
+        return solverInstance.setVibrationAmplitude((float)command.numberValue);
+    }
+    if (name == "setvibrationfrequency" || name == "vibrationfrequency")
+    {
+        // Hertz; only scenes with a vibrating pan accept it.
+        if (!command.hasNumber)
+            return false;
+        return solverInstance.setVibrationFrequency((float)command.numberValue);
+    }
+    if (name == "setsurfacefriction" || name == "surfacefriction")
+    {
+        // Friction coefficient between the scene's surface and its objects.
+        if (!command.hasNumber)
+            return false;
+        return solverInstance.setSurfaceFriction((float)command.numberValue);
     }
     if (name == "setiterations" || name == "iterations")
     {

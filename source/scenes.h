@@ -56,6 +56,265 @@ static void sceneStaticFriction(Solver *solver)
     }
 }
 
+// A flat ramp hinged along its low edge. The viewer's "Ramp" slider (bridge
+// command "rampAngle", degrees) lifts the far edge. The ramp has friction 1,
+// so each box's pair coefficient with it is sqrt(box friction) and the box
+// should start to slide when tan(angle) passes that coefficient.
+static const int FRICTION_TILT_BOX_COUNT = 5;
+static const float frictionTiltPairFriction[FRICTION_TILT_BOX_COUNT] = {0.2f, 0.4f, 0.6f, 0.8f, 1.0f};
+
+static void sceneFrictionTiltRamp(Solver *solver)
+{
+    solver->clear();
+    new Rigid(solver, {200, 200, 1}, 0.0f, 0.5f, {0, 0, 0});
+
+    const float3 rampSize = {24.0f, 14.0f, 0.5f};
+    const float halfLength = rampSize.x * 0.5f;
+    const float halfWidth = rampSize.y * 0.5f;
+    const float3 pivot = {-halfLength, 0.0f, 2.0f};
+    Rigid *ramp = new Rigid(solver, rampSize, 1.0f, 1.0f, pivot + float3{halfLength, 0, 0});
+
+    new Joint(solver, 0, ramp, pivot + float3{0, -halfWidth, 0}, {-halfLength, -halfWidth, 0});
+    new Joint(solver, 0, ramp, pivot + float3{0, halfWidth, 0}, {-halfLength, halfWidth, 0});
+    solver->tilt.lift = new Joint(solver, 0, ramp, pivot + float3{rampSize.x, 0, 0}, {halfLength, 0, 0});
+    solver->tilt.pivot = pivot;
+    solver->tilt.radius = rampSize.x;
+    solver->tilt.maxAngle = rad(60.0f);
+    solver->tilt.rate = rad(8.0f);
+    solver->tilt.accel = rad(4.0f);
+
+    const float3 boxSize = {1.5f, 1.5f, 0.5f};
+    for (int i = 0; i < FRICTION_TILT_BOX_COUNT; i++)
+    {
+        float mu = frictionTiltPairFriction[i];
+        float y = (i - (FRICTION_TILT_BOX_COUNT - 1) * 0.5f) * 2.5f;
+        float3 pos = ramp->positionLin + float3{halfLength - 3.0f, y, (rampSize.z + boxSize.z) * 0.5f};
+        new Rigid(solver, boxSize, 1.0f, mu * mu, pos);
+    }
+}
+
+// ---- Moving surfaces: a conveyor belt and a vibrating pan ----------------
+
+static const float MOVING_SURFACE_OBJECT_FRICTION = 0.5f;
+static const float MOVING_SURFACE_DEFAULT_MU = 0.6f;
+
+// A block of small mixed objects: cubes, flat rectangles, upright cylinders
+// and spheres, nudged off the grid so they do not stack in neat columns.
+// Layers sit close together: a pile dropped from a height lands hard enough
+// to squeeze a light object out sideways at speed.
+static void addMixedPile(Solver *solver, float3 corner, int nx, int ny, int nz, float spacing, float layerSpacing)
+{
+    for (int iz = 0; iz < nz; iz++)
+        for (int iy = 0; iy < ny; iy++)
+            for (int ix = 0; ix < nx; ix++)
+            {
+                uint32_t h = (uint32_t)(ix * 73856093) ^ (uint32_t)(iy * 19349663) ^ (uint32_t)(iz * 83492791);
+                float jx = ((h & 0xFF) / 255.0f - 0.5f) * 0.12f;
+                float jy = (((h >> 8) & 0xFF) / 255.0f - 0.5f) * 0.12f;
+                float3 pos = corner + float3{ix * spacing + jx, iy * spacing + jy, iz * layerSpacing};
+                const float friction = MOVING_SURFACE_OBJECT_FRICTION;
+                switch ((ix + 2 * iy + 3 * iz) % 4)
+                {
+                case 0:
+                    new Rigid(solver, {0.5f, 0.5f, 0.5f}, 1.0f, friction, pos);
+                    break;
+                case 1:
+                    new Rigid(solver, {0.65f, 0.4f, 0.3f}, 1.0f, friction, pos);
+                    break;
+                case 2:
+                    Rigid::makeCylinder(solver, 0.25f, 0.2f, 1.0f, friction, pos);
+                    break;
+                default:
+                    Rigid::makeSphere(solver, 0.26f, 1.0f, friction, pos);
+                    break;
+                }
+            }
+}
+
+// A level belt with side rails and a pile of mixed objects at the upstream
+// end. Bridge commands: "beltSpeed" (m/s, either direction) and
+// "surfaceFriction" (coefficient between the belt and the objects).
+static void sceneConveyorBelt(Solver *solver)
+{
+    solver->clear();
+    new Rigid(solver, {200, 200, 1}, 0.0f, 0.5f, {0, 0, 0});
+
+    const float3 beltSize = {30.0f, 6.0f, 0.5f};
+    const float beltTop = 3.25f;
+    Rigid *belt = new Rigid(solver, beltSize, 0.0f, 1.0f, {0, 0, beltTop - beltSize.z * 0.5f});
+    for (int side = -1; side <= 1; side += 2)
+        new Rigid(solver, {beltSize.x, 0.3f, 2.0f}, 0.0f, 0.1f, {0, side * (beltSize.y * 0.5f + 0.15f), beltTop + 0.75f});
+
+    solver->belt.bodies.push_back(belt);
+    solver->belt.direction = {1, 0, 0};
+    solver->belt.maxSpeed = 4.0f;
+    solver->setBeltSpeed(1.5f);
+    solver->surfaceBodies.push_back(belt);
+    solver->surfaceObjectFriction = MOVING_SURFACE_OBJECT_FRICTION;
+    solver->setSurfaceFriction(MOVING_SURFACE_DEFAULT_MU);
+
+    addMixedPile(solver, {-13.5f, -1.9f, beltTop + 0.32f}, 12, 6, 3, 0.76f, 0.62f);
+}
+
+// A pan that shakes along a line tilted up from the direction of travel, the
+// way a vibratory feeder does: each stroke carries the load forward while it
+// presses down, and slips back under it while it is light. Bridge commands:
+// "vibrationAmplitude" (m), "vibrationFrequency" (Hz), "surfaceFriction".
+static const float VIBRATION_THROW_DEGREES = 25.0f;
+
+static void sceneVibratoryPan(Solver *solver)
+{
+    solver->clear();
+    new Rigid(solver, {200, 200, 1}, 0.0f, 0.5f, {0, 0, 0});
+
+    const float3 panSize = {24.0f, 8.0f, 0.4f};
+    const float panTop = 3.2f;
+    const float wall = 0.3f;
+    std::vector<Rigid *> &pan = solver->vibration.bodies;
+    Rigid *floor = new Rigid(solver, panSize, 0.0f, 1.0f, {0, 0, panTop - panSize.z * 0.5f});
+    pan.push_back(floor);
+    for (int side = -1; side <= 1; side += 2)
+        pan.push_back(new Rigid(solver, {panSize.x, wall, 2.0f}, 0.0f, 0.1f, {0, side * (panSize.y + wall) * 0.5f, panTop + 0.8f}));
+    pan.push_back(new Rigid(solver, {wall, panSize.y + 2.0f * wall, 2.0f}, 0.0f, 0.1f, {-(panSize.x + wall) * 0.5f, 0, panTop + 0.8f}));
+    for (Rigid *body : pan)
+        solver->vibration.rest.push_back(body->positionLin);
+
+    const float angle = rad(VIBRATION_THROW_DEGREES);
+    solver->vibration.direction = {cosf(angle), 0.0f, sinf(angle)};
+    solver->vibration.maxAmplitude = 0.05f;
+    solver->vibration.maxFrequency = 8.0f;
+    solver->setVibrationAmplitude(0.02f);
+    solver->setVibrationFrequency(5.0f);
+    solver->surfaceBodies.push_back(floor);
+    solver->surfaceObjectFriction = MOVING_SURFACE_OBJECT_FRICTION;
+    solver->setSurfaceFriction(MOVING_SURFACE_DEFAULT_MU);
+
+    addMixedPile(solver, {-11.2f, -3.2f, panTop + 0.32f}, 10, 9, 3, 0.8f, 0.62f);
+}
+
+// Measurement scene for scripts/moving-surface-check.mjs: a belt (y < 0) and
+// a vibrating pan (y > 0), both stopped, each carrying five boxes whose pair
+// friction with the surface is 0.2 to 1.0 in order of y.
+static void sceneMovingSurfaceCheck(Solver *solver)
+{
+    solver->clear();
+    new Rigid(solver, {200, 200, 1}, 0.0f, 0.5f, {0, 0, 0});
+
+    const float top = 2.25f;
+    const float3 boxSize = {1.0f, 1.0f, 0.5f};
+    Rigid *belt = new Rigid(solver, {40.0f, 9.0f, 0.5f}, 0.0f, 1.0f, {0, -8.0f, top - 0.25f});
+    solver->belt.bodies.push_back(belt);
+    solver->belt.direction = {1, 0, 0};
+    solver->belt.maxSpeed = 4.0f;
+
+    Rigid *pan = new Rigid(solver, {24.0f, 9.0f, 0.5f}, 0.0f, 1.0f, {0, 8.0f, top - 0.25f});
+    solver->vibration.bodies.push_back(pan);
+    solver->vibration.rest.push_back(pan->positionLin);
+    const float angle = rad(VIBRATION_THROW_DEGREES);
+    solver->vibration.direction = {cosf(angle), 0.0f, sinf(angle)};
+    solver->vibration.maxAmplitude = 0.05f;
+    solver->vibration.maxFrequency = 8.0f;
+    solver->setVibrationFrequency(4.0f);
+
+    for (int i = 0; i < FRICTION_TILT_BOX_COUNT; i++)
+    {
+        float mu = frictionTiltPairFriction[i];
+        float y = (i - (FRICTION_TILT_BOX_COUNT - 1) * 0.5f) * 1.7f;
+        new Rigid(solver, boxSize, 1.0f, mu * mu, {-18.0f, -8.0f + y, top + boxSize.z * 0.5f});
+        new Rigid(solver, boxSize, 1.0f, mu * mu, {-6.0f, 8.0f + y, top + boxSize.z * 0.5f});
+    }
+}
+
+// A mixed pile dropped into a bin, and beside it a row of cylinders in the
+// poses a pile leaves them in. Everything here should come to rest and stay
+// there; viewer/scripts/pile-settle-check.mjs measures that.
+static void scenePileSettleCheck(Solver *solver)
+{
+    solver->clear();
+    new Rigid(solver, {200, 200, 1}, 0.0f, 0.5f, {0, 0, 0});
+    const float top = 0.5f;
+    const float friction = MOVING_SURFACE_OBJECT_FRICTION;
+
+    // Bin: four thin walls around a 6.4 x 6.4 floor area.
+    const float binHalf = 3.2f;
+    const float wall = 0.3f;
+    const float wallHeight = 3.0f;
+    for (int side = -1; side <= 1; side += 2)
+    {
+        new Rigid(solver, {wall, binHalf * 2.0f + wall * 2.0f, wallHeight}, 0.0f, friction, {side * (binHalf + wall * 0.5f), 0, top + wallHeight * 0.5f});
+        new Rigid(solver, {binHalf * 2.0f, wall, wallHeight}, 0.0f, friction, {0, side * (binHalf + wall * 0.5f), top + wallHeight * 0.5f});
+    }
+    addMixedPile(solver, {-2.4f, -2.4f, top + 0.4f}, 7, 7, 4, 0.8f, 0.62f);
+
+    // Fixtures, 1.5 apart along x from x = 10. Each starts at rest.
+    const float r = 0.25f;
+    const float h = 0.2f;
+    float x = 10.0f;
+    // 0: standing on a cap
+    Rigid::makeCylinder(solver, r, h, 1.0f, friction, {x, 0, top + h});
+    x += 1.5f;
+    // 1: lying on its side
+    Rigid *lying = Rigid::makeCylinder(solver, r, h, 1.0f, friction, {x, 0, top + r});
+    lying->positionAng = {sinf(rad(45.0f)), 0.0f, 0.0f, cosf(rad(45.0f))};
+    x += 1.5f;
+    // 2-4: three standing cylinders stacked cap on cap
+    for (int i = 0; i < 3; i++)
+        Rigid::makeCylinder(solver, r, h, 1.0f, friction, {x, 0, top + h + i * h * 2.0f});
+    x += 1.5f;
+    // 5-6: a sphere resting off-centre on the flat end of a wide cylinder
+    Rigid::makeCylinder(solver, 0.5f, 0.25f, 1.0f, friction, {x, 0, top + 0.25f});
+    Rigid::makeSphere(solver, 0.2f, 1.0f, friction, {x + 0.25f, 0, top + 0.5f + 0.2f});
+    x += 1.5f;
+    // 7-8: a box resting off-centre on the flat end of a wide cylinder
+    Rigid::makeCylinder(solver, 0.5f, 0.25f, 1.0f, friction, {x, 0, top + 0.25f});
+    new Rigid(solver, {0.4f, 0.4f, 0.4f}, 1.0f, friction, {x + 0.2f, 0.1f, top + 0.5f + 0.2f});
+    x += 1.5f;
+    // 9-10: a cylinder standing on a box
+    new Rigid(solver, {1.0f, 1.0f, 0.5f}, 1.0f, friction, {x, 0, top + 0.25f});
+    Rigid::makeCylinder(solver, r, h, 1.0f, friction, {x + 0.1f, 0.1f, top + 0.5f + h});
+    x += 1.5f;
+    // 11-12: a cylinder lying on its side across a box
+    new Rigid(solver, {1.0f, 1.0f, 0.5f}, 1.0f, friction, {x, 0, top + 0.25f});
+    Rigid *across = Rigid::makeCylinder(solver, r, h, 1.0f, friction, {x, 0, top + 0.5f + r});
+    across->positionAng = {sinf(rad(45.0f)), 0.0f, 0.0f, cosf(rad(45.0f))};
+    x += 1.5f;
+    // 13-16: four standing cylinders stacked off-centre, as a pile leaves them
+    for (int i = 0; i < 4; i++)
+        Rigid::makeCylinder(solver, r, h, 1.0f, friction, {x + ((i & 1) ? 0.06f : 0.0f), (i & 2) ? 0.05f : -0.02f, top + h + i * h * 2.0f});
+}
+
+// A large mixed pile dropped into a bin: a quarter each of cubes, flat
+// rectangles, cylinders and spheres. Used to measure the cost of box and
+// cylinder contacts at scale.
+static void sceneMixedPileBin(Solver *solver, int side, int layers)
+{
+    solver->clear();
+    new Rigid(solver, {400, 400, 1}, 0.0f, 0.5f, {0, 0, 0});
+    const float top = 0.5f;
+    const float friction = MOVING_SURFACE_OBJECT_FRICTION;
+    const float spacing = 0.8f;
+    const float binHalf = side * spacing * 0.5f + 0.4f;
+    const float wall = 0.5f;
+    const float wallHeight = 6.0f;
+    for (int s = -1; s <= 1; s += 2)
+    {
+        new Rigid(solver, {wall, binHalf * 2.0f + wall * 2.0f, wallHeight}, 0.0f, friction, {s * (binHalf + wall * 0.5f), 0, top + wallHeight * 0.5f});
+        new Rigid(solver, {binHalf * 2.0f, wall, wallHeight}, 0.0f, friction, {0, s * (binHalf + wall * 0.5f), top + wallHeight * 0.5f});
+    }
+    const float start = -(side - 1) * spacing * 0.5f;
+    addMixedPile(solver, {start, start, top + 0.4f}, side, side, layers, spacing, 0.62f);
+}
+
+static void sceneMixedPile5000(Solver *solver)
+{
+    sceneMixedPileBin(solver, 25, 8);
+}
+
+static void sceneMixedPile20000(Solver *solver)
+{
+    sceneMixedPileBin(solver, 50, 8);
+}
+
 static void scenePyramid(Solver *solver)
 {
     const int SIZE = 16;
@@ -181,6 +440,31 @@ static void sceneSphereRamp(Solver *solver)
         float friction = 0.1f + i * 0.2f;
         float3 pos = ramp->positionLin + rampTangent * (-12.0f + i * 1.4f) + float3{0, -3.5f + i, 0} + rampNormal * (0.5f + radius + 0.02f);
         Rigid::makeSphere(solver, radius, 1.0f, friction, pos);
+    }
+}
+
+// Friction check with a known answer: a 45 degree ramp with friction 1, so
+// the pair coefficient is sqrt(sphere friction). Below (2/7)tan(45) = 0.286
+// a sphere slides while spinning up; above it, it rolls without slipping.
+static void sceneSphereFrictionRamp(Solver *solver)
+{
+    solver->clear();
+    solver->sphereRollingResistance = 0.0f; // the closed-form answers assume none
+    new Rigid(solver, {1000, 1000, 1}, 0.0f, 0.5f, {0, 0, 0});
+
+    const float angle = rad(45.0f);
+    Rigid *ramp = new Rigid(solver, {36, 20, 1}, 0.0f, 1.0f, {0, 0, 14});
+    ramp->positionAng = {0, sinf(angle * 0.5f), 0, cosf(angle * 0.5f)};
+
+    float3 rampTangent = normalize(rotate(ramp->positionAng, float3{1, 0, 0}));
+    float3 rampNormal = normalize(rotate(ramp->positionAng, float3{0, 0, 1}));
+    const float radius = 0.5f;
+    const float pairFriction[5] = {0.0f, 0.1f, 0.2f, 0.5f, 0.9f};
+
+    for (int i = 0; i < 5; i++)
+    {
+        float3 pos = ramp->positionLin + rampTangent * -12.0f + float3{0, -6.0f + i * 3.0f, 0} + rampNormal * (0.5f + radius);
+        Rigid::makeSphere(solver, radius, 1.0f, pairFriction[i] * pairFriction[i], pos);
     }
 }
 
@@ -350,6 +634,22 @@ static void sceneSphereSphereContactProbe(Solver *solver)
     const float centerZ = 4.0f;
     Rigid::makeSphere(solver, sphereRadius, 1.0f, 0.5f, {-sphereRadius * 0.45f, 0.0f, centerZ});
     Rigid::makeSphere(solver, sphereRadius, 1.0f, 0.5f, {sphereRadius * 0.45f, 0.0f, centerZ});
+}
+
+// 300 spheres spawned almost on top of each other: every pair overlaps, so
+// the contact graph is complete and graph coloring needs one color per body.
+// Exists to exercise the GPU solver well past 256 colors.
+static void sceneSphereOverlapStress(Solver *solver)
+{
+    solver->clear();
+    new Rigid(solver, {60, 60, 1}, 0.0f, 0.7f, {0, 0, 0});
+
+    const float sphereRadius = 0.5f;
+    for (int i = 0; i < 300; ++i)
+    {
+        float3 offset = {sceneJitter(i * 3 + 0), sceneJitter(i * 3 + 1), sceneJitter(i * 3 + 2)};
+        Rigid::makeSphere(solver, sphereRadius, 1.0f, 0.5f, float3{0.0f, 0.0f, 6.0f} + offset * 0.2f);
+    }
 }
 
 static void sceneSphereCylinderContactProbe(Solver *solver)
@@ -1149,6 +1449,13 @@ static void (*scenes[])(Solver *) = {
     sceneGround,
     sceneDynamicFriction,
     sceneStaticFriction,
+    sceneFrictionTiltRamp,
+    sceneConveyorBelt,
+    sceneVibratoryPan,
+    sceneMovingSurfaceCheck,
+    scenePileSettleCheck,
+    sceneMixedPile5000,
+    sceneMixedPile20000,
     scenePyramid,
     sceneRope,
     sceneHeavyRope,
@@ -1158,6 +1465,7 @@ static void (*scenes[])(Solver *) = {
     sceneStackRatio,
     sceneSphereStack,
     sceneSphereRamp,
+    sceneSphereFrictionRamp,
     sceneCapsuleStack,
     sceneCapsuleRamp,
     sceneCylinderStack,
@@ -1185,6 +1493,7 @@ static void (*scenes[])(Solver *) = {
     sceneBoxBoxContactProbe,
     sceneRotatedBoxBoxContactProbe,
     sceneBoxClusterContactProbe,
+    sceneSphereOverlapStress,
     sceneNewtonsCradle,
     sceneSoftBody,
     sceneSoftBodyFine,
@@ -1198,6 +1507,13 @@ static const char *sceneNames[] = {
     "Ground",
     "Dynamic Friction",
     "Static Friction",
+    "Friction Tilt Ramp",
+    "Conveyor Belt",
+    "Vibratory Pan",
+    "Moving Surface Check",
+    "Pile Settle Check",
+    "Mixed Pile 5000",
+    "Mixed Pile 20000",
     "Pyramid",
     "Rope",
     "Heavy Rope",
@@ -1207,6 +1523,7 @@ static const char *sceneNames[] = {
     "Stack Ratio",
     "Sphere Stack",
     "Sphere Ramp",
+    "Sphere Friction Ramp",
     "Capsule Stack",
     "Capsule Ramp",
     "Cylinder Stack",
@@ -1234,6 +1551,7 @@ static const char *sceneNames[] = {
     "Box Box Contact Probe",
     "Rotated Box Box Contact Probe",
     "Box Cluster Contact Probe",
+    "Sphere Overlap Stress 300",
     "Newton's Cradle",
     "Soft Body",
     "Soft Body 8x8x8",
@@ -1242,4 +1560,4 @@ static const char *sceneNames[] = {
     "Bridge",
     "Breakable"};
 
-static const int sceneCount = 47;
+static const int sceneCount = 56;

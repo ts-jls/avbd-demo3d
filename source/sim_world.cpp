@@ -46,7 +46,6 @@ void SimWorld::clear()
     springIds.clear();
     ignoreCollisionIds.clear();
     manifoldIds.clear();
-    bodyConstraintIds.clear();
     freeBodyIds.clear();
     freeConstraintIds.clear();
 }
@@ -134,8 +133,6 @@ void SimWorld::syncFromLegacy(Solver &solver)
     springIds.clear();
     ignoreCollisionIds.clear();
     manifoldIds.clear();
-    bodyConstraintIds.clear();
-    bodyConstraintIds.resize(bodies.size());
 
     for (Rigid *body = solver.bodies; body != 0; body = body->next)
     {
@@ -157,11 +154,6 @@ void SimWorld::syncFromLegacy(Solver &solver)
         constraint.source = force;
         constraint.bodyA = bodyIdFor(force->bodyA);
         constraint.bodyB = bodyIdFor(force->bodyB);
-
-        if (constraint.bodyA != INVALID_BODY_ID && constraint.bodyA < bodyConstraintIds.size())
-            bodyConstraintIds[constraint.bodyA].push_back(force->denseId);
-        if (constraint.bodyB != INVALID_BODY_ID && constraint.bodyB < bodyConstraintIds.size())
-            bodyConstraintIds[constraint.bodyB].push_back(force->denseId);
 
         switch (constraint.type)
         {

@@ -19,6 +19,8 @@
 
 #include "avbd_gpu_solver.h"
 
+#include "avbd_gpu_pair_wgsl.h"
+
 #include "parallel_for.h"
 #include "webgpu_device.h"
 
@@ -26,6 +28,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <unordered_map>
@@ -61,10 +64,11 @@ inline float elapsedMsAvbd(Clock::time_point begin, Clock::time_point end)
     return std::chrono::duration<float, std::milli>(end - begin).count();
 }
 
-// Mirrors manifold.cpp's file-local isCylinderCapContact.
-inline bool isCylinderCapContactKey(int featureKey)
+// Mirrors manifold.cpp's file-local cylinderRollingContact.
+inline bool isCylinderRollingContact(const Rigid *bodyA, const Rigid *bodyB, int featureKey)
 {
-    return (featureKey & 0xFFFFFF00) == 0x05000000 || (featureKey & 0xFFFFFF00) == 0x06000000;
+    return (featureKey & MANIFOLD_FEATURE_ROLLING) != 0
+        && (bodyA->shape.type == RIGID_SHAPE_CYLINDER || bodyB->shape.type == RIGID_SHAPE_CYLINDER);
 }
 
 // Sentinel encoding for "infinite" stiffness/fracture in f32 GPU buffers.
@@ -74,6 +78,12 @@ const float GPU_INF_SENTINEL = 1.0e30f;
 const uint32_t ADJ_KIND_CONTACT = 0u;
 const uint32_t ADJ_KIND_JOINT = 1u;
 const uint32_t ADJ_KIND_SPRING = 2u;
+const uint32_t ADJ_KIND_PAIR = 3u; // a GPU manifold pair: index is the first of its contact slots
+
+// Contact slots a GPU manifold pair owns (MAX_PAIR_CONTACTS in the shader).
+const uint32_t PAIR_CONTACT_SLOTS = 8u;
+// vec4<u32> entries of pair state per pair: four per contact slot.
+const uint32_t PAIR_STATE_STRIDE = 32u;
 
 inline uint32_t adjEntryEncode(uint32_t kind, bool isBodyA, uint32_t index)
 {
@@ -86,22 +96,22 @@ struct GpuAvbdBody
 {
     float posLin[4];     // xyz position, w mass
     float posAng[4];     // quat xyzw
-    float initialLin[4]; // xyz, w unused
+    float initialLin[4]; // xyz, w friction (the body's own, whatever the sphere friction switch says)
     float initialAng[4];
     float inertialLin[4];
     float inertialAng[4];
     float moment[4];   // xyz inertia diagonal, w shape type
-    float shape[4];    // x radius, y halfLength
-    float velocity[4]; // xyz linear velocity at q- (for the swept-sphere test)
-    float halfSize[4]; // xyz box half extents
+    float shape[4];    // x radius, y halfLength, z friction (0 when sphere friction is off), w surface velocity x
+    float velocity[4]; // xyz linear velocity at q- (for the swept-sphere test), w surface velocity y
+    float halfSize[4]; // xyz box half extents, w surface velocity z (world; see Rigid::surfaceVelocity)
 };
 
 struct GpuAvbdContact
 {
-    uint32_t header[4]; // bodyA, bodyB, flags (bit0 cylinder cap), pad
+    uint32_t header[4]; // bodyA, bodyB, flags (bit0 cylinder rolling contact), pad
     float n[4];         // basis row 0, w = friction
-    float t1[4];        // basis row 1
-    float t2[4];        // basis row 2
+    float t1[4];        // basis row 1, w = surface shift along it (see Manifold::surfaceShift)
+    float t2[4];        // basis row 2, w = surface shift along it
     float rA[4];
     float rB[4];
     float c0[4];
@@ -136,7 +146,7 @@ struct GpuAvbdParams
     float betaLin;
     float betaAng;
     uint32_t bodyCount;
-    uint32_t contactCount; // CPU manifold contacts + GPU sphere-pair contacts
+    uint32_t contactCount; // CPU manifold contacts + GPU sphere-pair contacts + GPU manifold pair slots
     uint32_t jointCount;
     uint32_t springCount;
     float gamma;
@@ -147,10 +157,13 @@ struct GpuAvbdParams
     uint32_t spherePairBase; // u32 offset of pair records inside adjEntries
     uint32_t cpuContactBase; // first contact slot owned by the GPU narrowphase
     uint32_t padU0;
+    uint32_t manifoldPairCount;
+    uint32_t manifoldPairBase;    // u32 offset of manifold pair records inside adjEntries
+    uint32_t manifoldContactBase; // first contact slot owned by manifold pairs
+    uint32_t padU1;
 };
 
 const uint32_t COLOR_SLOT_STRIDE = 256; // dynamic uniform offset alignment
-const uint32_t MAX_COLOR_SLOTS = 256;
 
 const char *AVBD_SOLVER_WGSL = R"(
 struct Body {
@@ -201,6 +214,7 @@ struct Params {
     counts : vec4<u32>,      // bodyCount, contactCount, jointCount, springCount
     misc : vec4<f32>,        // gamma, collisionMargin, unused, unused
     sphere : vec4<u32>,      // spherePairCount, spherePairBase, cpuContactBase, unused
+    pairs : vec4<u32>,       // manifold pairs: count, record offset, first contact slot, unused
 };
 
 struct ColorParams {
@@ -306,20 +320,52 @@ fn qrot(q : vec4<f32>, v : vec3<f32>) -> vec3<f32> {
     return v + t * q.w + cross(u, t);
 }
 
-// maths.h operator-(quat, quat): 2 * vec(a * inverse(b)); quats stay unit.
+// maths.h operator-(quat, quat): rotation vector taking b to a (exact log
+// map, shortest arc); quats stay unit.
 fn qsub(a : vec4<f32>, b : vec4<f32>) -> vec3<f32> {
-    return qmul(a, qconj(b)).xyz * 2.0;
+    let q = qmul(a, qconj(b));
+    let s = length(q.xyz);
+    let sgn = select(1.0, -1.0, q.w < 0.0);
+    if (s < 1.0e-6) {
+        return q.xyz * (2.0 * sgn);
+    }
+    return q.xyz * (2.0 * atan2(s, q.w * sgn) * sgn / s);
 }
 
-// maths.h operator+(quat, float3): normalize(a + quat(b,0)*a*0.5)
+// maths.h operator+(quat, float3): rotate q by the rotation vector w (exact
+// exponential map, the inverse of qsub).
 fn qaddv(q : vec4<f32>, w : vec3<f32>) -> vec4<f32> {
-    return normalize(q + qmul(vec4<f32>(w, 0.0), q) * 0.5);
+    let angle = length(w);
+    if (angle < 1.0e-6) {
+        return normalize(q + qmul(vec4<f32>(w, 0.0), q) * 0.5);
+    }
+    return normalize(qmul(vec4<f32>(w * (sin(angle * 0.5) / angle), cos(angle * 0.5)), q));
+}
+
+// maths.h addRotationBounded: apply the update w to q, keeping the total
+// rotation away from `start` (orientation at the start of the step) bounded,
+// so no rotation difference ever wraps past pi and flips sign.
+const MAX_STEP_ROTATION : f32 = 1.5;
+
+fn qaddBounded(q : vec4<f32>, w : vec3<f32>, start : vec4<f32>) -> vec4<f32> {
+    var step = w;
+    let w2 = dot(w, w);
+    if (w2 > MAX_STEP_ROTATION * MAX_STEP_ROTATION) {
+        step = w * (MAX_STEP_ROTATION / sqrt(w2));
+    }
+    var r = qaddv(q, step);
+    let d = qmul(r, qconj(start));
+    if (abs(d.w) < 0.7316889) {
+        let total = qsub(r, start);
+        r = qaddv(start, total * (MAX_STEP_ROTATION / length(total)));
+    }
+    return r;
 }
 
 // ---- contact offset (port of manifold.cpp contactOffsetWorld) ----
 // shape type: 0 box, 1 sphere, 2 capsule, 3 cylinder
 
-fn contactOffsetWorld(b : Body, localOffset : vec3<f32>, n : vec3<f32>, isA : bool, capContact : bool) -> vec3<f32> {
+fn contactOffsetWorld(b : Body, localOffset : vec3<f32>, n : vec3<f32>, isA : bool, stepStart : bool) -> vec3<f32> {
     let st = b.moment.w;
     let radius = b.shape.x;
     let halfLen = b.shape.y;
@@ -333,41 +379,10 @@ fn contactOffsetWorld(b : Body, localOffset : vec3<f32>, n : vec3<f32>, isA : bo
         centerZ = clamp(centerZ, -halfLen, halfLen);
         return axis * centerZ + n * select(radius, -radius, isA);
     }
-    if (st == 3.0) {
-        let supportW = n * select(1.0, -1.0, isA);
-        let supportL = qrot(qconj(b.posAng), supportW);
-        let storedRadial = sqrt(localOffset.x * localOffset.x + localOffset.y * localOffset.y);
-        if (capContact) {
-            var local = vec3<f32>(0.0);
-            if (storedRadial > 1.0e-6) {
-                local.x = localOffset.x / storedRadial * radius;
-                local.y = localOffset.y / storedRadial * radius;
-            }
-            var capSign : f32;
-            if (abs(localOffset.z) > 1.0e-6) {
-                capSign = select(-1.0, 1.0, localOffset.z >= 0.0);
-            } else {
-                capSign = select(-1.0, 1.0, supportL.z >= 0.0);
-            }
-            local.z = halfLen * capSign;
-            return qrot(b.posAng, local);
-        }
-        let radialLen = sqrt(supportL.x * supportL.x + supportL.y * supportL.y);
-        var z : f32;
-        if (abs(supportL.z) > 0.15) {
-            z = select(-halfLen, halfLen, supportL.z >= 0.0);
-        } else {
-            z = clamp(localOffset.z, -halfLen, halfLen);
-        }
-        var local = vec3<f32>(0.0, 0.0, z);
-        if (radialLen > 1.0e-6) {
-            local.x = supportL.x / radialLen * radius;
-            local.y = supportL.y / radialLen * radius;
-        } else if (storedRadial > 1.0e-6) {
-            local.x = localOffset.x / storedRadial * radius;
-            local.y = localOffset.y / storedRadial * radius;
-        }
-        return qrot(b.posAng, local);
+    // A cylinder's rolling contact (side or rim) keeps the offset it had when
+    // the step began; see manifold.cpp contactOffsetWorld.
+    if (st == 3.0 && stepStart) {
+        return qrot(b.initialAng, localOffset);
     }
     return qrot(b.posAng, localOffset);
 }
@@ -386,9 +401,9 @@ struct ContactEval {
 fn evalContact(c : ContactC, alpha : f32) -> ContactEval {
     let bA = bodies[c.header.x];
     let bB = bodies[c.header.y];
-    let capFlag = (c.header.z & 1u) != 0u;
-    let rAW = contactOffsetWorld(bA, c.rA.xyz, c.n.xyz, true, capFlag);
-    let rBW = contactOffsetWorld(bB, c.rB.xyz, c.n.xyz, false, capFlag);
+    let stepStart = (c.header.z & 1u) != 0u;
+    let rAW = contactOffsetWorld(bA, c.rA.xyz, c.n.xyz, true, stepStart);
+    let rBW = contactOffsetWorld(bB, c.rB.xyz, c.n.xyz, false, stepStart);
 
     let dqALin = bA.posLin.xyz - bA.initialLin.xyz;
     let dqAAng = qsub(bA.posAng, bA.initialAng);
@@ -400,7 +415,8 @@ fn evalContact(c : ContactC, alpha : f32) -> ContactEval {
     let jAAng = M3(cross(rAW, jALin.r0), cross(rAW, jALin.r1), cross(rAW, jALin.r2));
     let jBAng = M3(cross(rBW, jBLin.r0), cross(rBW, jBLin.r1), cross(rBW, jBLin.r2));
 
-    let C = c.c0.xyz * (1.0 - alpha) + m3v(jALin, dqALin) + m3v(jBLin, dqBLin) + m3v(jAAng, dqAAng) + m3v(jBAng, dqBAng);
+    let C = c.c0.xyz * (1.0 - alpha) + m3v(jALin, dqALin) + m3v(jBLin, dqBLin) + m3v(jAAng, dqAAng) + m3v(jBAng, dqBAng)
+        + vec3<f32>(0.0, c.t1.w, c.t2.w);
 
     var F = c.penalty.xyz * C + c.lambda.xyz;
     F.x = min(F.x, 0.0);
@@ -526,25 +542,39 @@ fn primal(@builtin(global_invocation_id) gid : vec3<u32>) {
         let isA = ((e >> 29u) & 1u) == 1u;
         let idx = e & 0x1FFFFFFFu;
 
-        if (kind == 0u) {
-            // Contact (Manifold::updatePrimal for a single contact point)
-            let c = contacts[idx];
-            let ev = evalContact(c, alpha);
-            let sgn = select(-1.0, 1.0, isA);
-            let jLin = M3(c.n.xyz * sgn, c.t1.xyz * sgn, c.t2.xyz * sgn);
-            let rW = select(ev.rBW, ev.rAW, isA);
-            let jAng = M3(cross(rW, jLin.r0), cross(rW, jLin.r1), cross(rW, jLin.r2));
+        if (kind == 0u || kind == 3u) {
+            // Contact (Manifold::updatePrimal for a single contact point).
+            // Kind 3 is a GPU manifold pair: a block of slots filled from
+            // the front. An empty slot has no penalty and adds nothing.
+            let slots = select(1u, 8u, kind == 3u);
+            for (var q = 0u; q < slots; q = q + 1u) {
+                let c = contacts[idx + q];
+                if (c.penalty.x <= 0.0) {
+                    break;
+                }
+                let ev = evalContact(c, alpha);
+                let sgn = select(-1.0, 1.0, isA);
+                let jLin = M3(c.n.xyz * sgn, c.t1.xyz * sgn, c.t2.xyz * sgn);
+                let rW = select(ev.rBW, ev.rAW, isA);
+                let jAng = M3(cross(rW, jLin.r0), cross(rW, jLin.r1), cross(rW, jLin.r2));
 
-            let Kd = m3diag(c.penalty.xyz);
-            let jLinT = m3t(jLin);
-            let jAngT = m3t(jAng);
-            let jAngTk = m3m(jAngT, Kd);
+                // Sliding contact: stiffness of the capped friction force, with
+                // PENALTY_MIN as the floor (see Manifold::updatePrimal).
+                var kT = c.penalty.yz;
+                if (ev.preFs > ev.bounds && ev.preFs > 0.0) {
+                    kT = max(kT * (ev.bounds / ev.preFs), min(kT, vec2<f32>(PENALTY_MIN)));
+                }
+                let Kd = m3diag(vec3<f32>(c.penalty.x, kT));
+                let jLinT = m3t(jLin);
+                let jAngT = m3t(jAng);
+                let jAngTk = m3m(jAngT, Kd);
 
-            lhsLin = m3add(lhsLin, m3m(m3m(jLinT, Kd), jLin));
-            lhsAng = m3add(lhsAng, m3m(jAngTk, jAng));
-            lhsCross = m3add(lhsCross, m3m(jAngTk, jLin));
-            rhsLin = rhsLin + m3v(jLinT, ev.F);
-            rhsAng = rhsAng + m3v(jAngT, ev.F);
+                lhsLin = m3add(lhsLin, m3m(m3m(jLinT, Kd), jLin));
+                lhsAng = m3add(lhsAng, m3m(jAngTk, jAng));
+                lhsCross = m3add(lhsCross, m3m(jAngTk, jLin));
+                rhsLin = rhsLin + m3v(jLinT, ev.F);
+                rhsAng = rhsAng + m3v(jAngT, ev.F);
+            }
         } else if (kind == 1u) {
             // Joint (Joint::updatePrimal)
             let j = joints[idx];
@@ -626,7 +656,7 @@ fn primal(@builtin(global_invocation_id) gid : vec3<u32>) {
 
     let dx = ldlSolve(lhsLin, lhsAng, lhsCross, -rhsLin, -rhsAng);
     bodies[bi].posLin = vec4<f32>(body.posLin.xyz + dx.lin, mass);
-    bodies[bi].posAng = qaddv(body.posAng, dx.ang);
+    bodies[bi].posAng = qaddBounded(body.posAng, dx.ang, body.initialAng);
 }
 
 )" R"(
@@ -639,6 +669,9 @@ fn contactDualOne(i : u32) {
     let alpha = params.dtAlphaBeta.y;
     let betaLin = params.dtAlphaBeta.z;
     let c = contacts[i];
+    if (c.penalty.x <= 0.0) {
+        return; // empty slot of a GPU pair
+    }
     let ev = evalContact(c, alpha);
 
     var pen = c.penalty.xyz;
@@ -650,6 +683,8 @@ fn contactDualOne(i : u32) {
         pen.y = min(pen.y + betaLin * abs(ev.C.y), PENALTY_MAX);
         pen.z = min(pen.z + betaLin * abs(ev.C.z), PENALTY_MAX);
         stick = select(0.0, 1.0, length(ev.C.yz) < STICK_THRESH);
+    } else {
+        stick = 0.0; // sliding lets go of the stuck location (Manifold::updateDual)
     }
     contacts[i].lambda = vec4<f32>(ev.F, stick);
     contacts[i].penalty = vec4<f32>(pen, c.penalty.w);
@@ -714,11 +749,13 @@ fn constraintDual(@builtin(global_invocation_id) gid : vec3<u32>) {
 }
 
 )" R"(
-// ---- GPU sphere narrowphase: sphere-sphere, dynamic sphere vs static box,
-// dynamic sphere vs static cylinder. Exact ports of addRoundContact /
-// collideRoundBox (sphere path) / collideCylinderRound at q- positions, plus
-// Manifold::initialize's warmstart for round shapes (sphere contacts are
-// frictionless, so only normal lambda/penalty persist). ----
+// ---- GPU sphere narrowphase: sphere-sphere, dynamic sphere vs box, dynamic
+// sphere vs cylinder (the box or cylinder static or moving). Exact ports of
+// addRoundContact / collideRoundBox (sphere path) / collideCylinderRound at
+// q- positions, plus
+// Manifold::initialize's warmstart for sphere contacts. Each pair keeps
+// (lambdaN, penaltyN, penaltyT1, penaltyT2): tangential stiffness carries
+// over, the friction force does not (see Manifold::initialize). ----
 
 struct NarrowphaseHit {
     hit : bool,
@@ -737,11 +774,23 @@ fn closestPointOnSegmentW(a : vec3<f32>, b : vec3<f32>, p : vec3<f32>) -> vec3<f
     return a + ab * t;
 }
 
-// Port of collideRoundBox for a sphere vs a static box at q-. Returns the
+// Port of thinStaticBoxSide: a flat box answers with its top, a wall with the
+// face on the side the sphere was on a step ago.
+fn thinStaticBoxSide(axisDir : vec3<f32>, sphere : Body, box : Body, dt : f32) -> f32 {
+    if (abs(axisDir.z) >= 0.5) {
+        return select(-1.0, 1.0, axisDir.z >= 0.0);
+    }
+    let before = sphere.initialLin.xyz - (sphere.velocity.xyz - box.velocity.xyz) * dt - box.initialLin.xyz;
+    return select(-1.0, 1.0, dot(before, axisDir) >= 0.0);
+}
+
+// Port of collideRoundBox for a sphere vs a box at q-. Returns the
 // box->sphere normal, the surface point on the box, and whether contact
-// exists. Branch order matches the CPU exactly: thin-static-top, inside-box
-// (swept or static-thinnest-axis pick), separated (swept or none).
-fn sphereStaticBoxContact(sphere : Body, box : Body, dt : f32,
+// exists. Branch order matches the CPU exactly: thin-static-top (static box
+// only), inside-box (swept, else the exit face: a static box's thinnest
+// axis, a moving box's face against the relative motion or its nearest
+// face), separated (swept or none).
+fn sphereBoxContact(sphere : Body, box : Body, dt : f32,
                           normalOut : ptr<function, vec3<f32>>,
                           xBoxOut : ptr<function, vec3<f32>>) -> bool {
     let center = sphere.initialLin.xyz;
@@ -754,14 +803,16 @@ fn sphereStaticBoxContact(sphere : Body, box : Body, dt : f32,
     var axes = array<vec3<f32>, 3>(ax0, ax1, ax2);
     var halfArr = array<f32, 3>(half.x, half.y, half.z);
 
-    // Thin static box top (collideThinStaticBoxTopRound, sphere case).
+    // Thin static box top (collideThinStaticBoxTopRound, sphere case). A
+    // moving box has no top.
+    let boxStatic = box.posLin.w <= 0.0;
     var thinAxis = 0;
     if (halfArr[1] < halfArr[thinAxis]) { thinAxis = 1; }
     if (halfArr[2] < halfArr[thinAxis]) { thinAxis = 2; }
     let axisA = (thinAxis + 1) % 3;
     let axisB = (thinAxis + 2) % 3;
-    if (halfArr[thinAxis] * 4.0 <= min(halfArr[axisA], halfArr[axisB])) {
-        let sign = select(-1.0, 1.0, axes[thinAxis].z >= 0.0);
+    if (boxStatic && halfArr[thinAxis] * 4.0 <= min(halfArr[axisA], halfArr[axisB])) {
+        let sign = thinStaticBoxSide(axes[thinAxis], sphere, box, dt);
         let normal = axes[thinAxis] * sign;
         let d = center - boxCenter;
         var local = vec3<f32>(dot(d, ax0), dot(d, ax1), dot(d, ax2));
@@ -770,7 +821,8 @@ fn sphereStaticBoxContact(sphere : Body, box : Body, dt : f32,
         var inRange = signedDistance <= radius;
         for (var axis = 0; axis < 3; axis++) {
             if (axis == thinAxis) { continue; }
-            if (localArr[axis] < -halfArr[axis] - radius || localArr[axis] > halfArr[axis] + radius) {
+            // Only while the centre is over the plate (see thinStaticBoxTopContact).
+            if (localArr[axis] < -halfArr[axis] || localArr[axis] > halfArr[axis]) {
                 inRange = false;
             }
         }
@@ -801,12 +853,12 @@ fn sphereStaticBoxContact(sphere : Body, box : Body, dt : f32,
 
     let inside = abs(local.x) <= half.x && abs(local.y) <= half.y && abs(local.z) <= half.z;
 
-    // Swept sphere vs expanded box (sweptSphereBoxContact); box is static so
-    // relative velocity is the sphere's.
+    // Swept sphere vs expanded box (sweptSphereBoxContact), along the
+    // sphere's velocity relative to the box.
     var sweptHit = false;
     var sweptNormal = vec3<f32>(0.0);
     var sweptPoint = vec3<f32>(0.0);
-    let vel = sphere.velocity.xyz;
+    let vel = sphere.velocity.xyz - box.velocity.xyz;
     if (dt > 0.0 && dot(vel, vel) >= 1.0e-6) {
         let p1 = center - boxCenter;
         let p0 = p1 - vel * dt;
@@ -870,11 +922,42 @@ fn sphereStaticBoxContact(sphere : Body, box : Body, dt : f32,
             surface = sweptPoint;
             distSq = 1.0;
         } else {
-            // Static box: exit along the thinnest axis, signed by world up.
             var axis = 0;
-            if (halfArr[1] < halfArr[axis]) { axis = 1; }
-            if (halfArr[2] < halfArr[axis]) { axis = 2; }
-            let sign = select(-1.0, 1.0, axes[axis].z >= 0.0);
+            var sign = select(-1.0, 1.0, local.x >= 0.0);
+            if (boxStatic) {
+                // Static box: exit along the thinnest axis, by thinStaticBoxSide.
+                if (halfArr[1] < halfArr[axis]) { axis = 1; }
+                if (halfArr[2] < halfArr[axis]) { axis = 2; }
+                sign = thinStaticBoxSide(axes[axis], sphere, box, dt);
+            } else if (dot(vel, vel) > 1.0e-6) {
+                // Moving box: the face that most opposes the relative motion.
+                var bestDot = -3.0e38;
+                for (var candidateAxis = 0; candidateAxis < 3; candidateAxis++) {
+                    for (var candidateSide = 0; candidateSide < 2; candidateSide++) {
+                        let candidateSign = select(1.0, -1.0, candidateSide == 0);
+                        let against = dot(axes[candidateAxis] * candidateSign, -vel);
+                        if (against > bestDot) {
+                            bestDot = against;
+                            axis = candidateAxis;
+                            sign = candidateSign;
+                        }
+                    }
+                }
+            } else {
+                // Moving box, no relative motion: the nearest face.
+                var bestDistance = half.x - abs(local.x);
+                let distanceY = half.y - abs(local.y);
+                if (distanceY < bestDistance) {
+                    axis = 1;
+                    sign = select(-1.0, 1.0, local.y >= 0.0);
+                    bestDistance = distanceY;
+                }
+                let distanceZ = half.z - abs(local.z);
+                if (distanceZ < bestDistance) {
+                    axis = 2;
+                    sign = select(-1.0, 1.0, local.z >= 0.0);
+                }
+            }
             var surf = array<f32, 3>(local.x, local.y, local.z);
             surf[axis] = halfArr[axis] * sign;
             surface = boxCenter + ax0 * surf[0] + ax1 * surf[1] + ax2 * surf[2];
@@ -899,6 +982,7 @@ fn sphereStaticBoxContact(sphere : Body, box : Body, dt : f32,
     return true;
 }
 
+)" R"(
 @compute @workgroup_size(64)
 fn sphereNarrowphase(@builtin(global_invocation_id) gid : vec3<u32>) {
     let p = gid.x;
@@ -917,7 +1001,10 @@ fn sphereNarrowphase(@builtin(global_invocation_id) gid : vec3<u32>) {
     let stA = bA.moment.w;
     let stB = bB.moment.w;
     var rec : ContactC; // zero-initialized; a non-overlapping pair contributes nothing
-    rec.header = vec4<u32>(ia, ib, 0u, 0u);
+    // Flag bit0: a cylinder's contact with a sphere is a rolling contact
+    // (MANIFOLD_FEATURE_ROLLING), solved with the offset the cylinder had when
+    // the step began. It only matters for a cylinder that turns.
+    rec.header = vec4<u32>(ia, ib, select(0u, 1u, stA == 3.0 || stB == 3.0), 0u);
 
     // Contacts are generated at q- (pre-warmstart positions), like the CPU.
     var result : NarrowphaseHit;
@@ -939,7 +1026,7 @@ fn sphereNarrowphase(@builtin(global_invocation_id) gid : vec3<u32>) {
             result.xB = bB.initialLin.xyz - nAB * bB.shape.x;
         }
     } else if ((stA == 1.0 && stB == 0.0) || (stA == 0.0 && stB == 1.0)) {
-        // Dynamic sphere vs static box (collideRoundBox, sphere path).
+        // Dynamic sphere vs box (collideRoundBox, sphere path).
         let roundIsA = stA == 1.0;
         var sphere = bA;
         var box = bB;
@@ -949,7 +1036,7 @@ fn sphereNarrowphase(@builtin(global_invocation_id) gid : vec3<u32>) {
         }
         var normalBoxToRound = vec3<f32>(0.0);
         var xBox = vec3<f32>(0.0);
-        if (sphereStaticBoxContact(sphere, box, params.dtAlphaBeta.x, &normalBoxToRound, &xBox)) {
+        if (sphereBoxContact(sphere, box, params.dtAlphaBeta.x, &normalBoxToRound, &xBox)) {
             let xRound = sphere.initialLin.xyz - normalBoxToRound * sphere.shape.x;
             result.hit = true;
             if (roundIsA) {
@@ -963,7 +1050,7 @@ fn sphereNarrowphase(@builtin(global_invocation_id) gid : vec3<u32>) {
             }
         }
     } else {
-        // Dynamic sphere vs static cylinder (collideCylinderRound + addRoundContact).
+        // Dynamic sphere vs cylinder (collideCylinderRound).
         let cylinderIsA = stA == 3.0;
         var sphere = bB;
         var cyl = bA;
@@ -971,33 +1058,59 @@ fn sphereNarrowphase(@builtin(global_invocation_id) gid : vec3<u32>) {
             sphere = bA;
             cyl = bB;
         }
+        // The cylinder's real surface: flat caps, round side, rims.
         let axis = qrot(cyl.initialAng, vec3<f32>(0.0, 0.0, 1.0));
-        let segA = cyl.initialLin.xyz - axis * cyl.shape.y;
-        let segB = cyl.initialLin.xyz + axis * cyl.shape.y;
-        let centerCyl = closestPointOnSegmentW(segA, segB, sphere.initialLin.xyz);
-        let centerSph = sphere.initialLin.xyz;
-        var centerA = centerCyl;
-        var radA = cyl.shape.x;
-        var centerB = centerSph;
-        var radB = sphere.shape.x;
-        if (!cylinderIsA) {
-            centerA = centerSph;
-            radA = sphere.shape.x;
-            centerB = centerCyl;
-            radB = cyl.shape.x;
-        }
-        let delta = centerB - centerA;
-        let radiusSum = radA + radB;
-        let distSq = dot(delta, delta);
-        if (distSq <= radiusSum * radiusSum) {
-            var nAB = vec3<f32>(1.0, 0.0, 0.0);
-            if (distSq > 1.0e-6) {
-                nAB = delta / sqrt(distSq);
+        let cylRadius = cyl.shape.x;
+        let cylHalf = cyl.shape.y;
+        let sphRadius = sphere.shape.x;
+        let d = sphere.initialLin.xyz - cyl.initialLin.xyz;
+        let t = dot(d, axis);
+        let radial = d - axis * t;
+        let radialLen = length(radial);
+        var normal = vec3<f32>(0.0, 0.0, 1.0); // cylinder to sphere
+        var xCyl = cyl.initialLin.xyz;
+        var hit = false;
+        if (radialLen <= cylRadius && abs(t) <= cylHalf) {
+            var radialDir = vec3<f32>(0.0);
+            if (radialLen > 1.0e-6) {
+                radialDir = radial / radialLen;
+            } else {
+                let tangent = select(vec3<f32>(0.0, -axis.z, axis.y), vec3<f32>(-axis.y, axis.x, 0.0), abs(axis.x) > abs(axis.z));
+                radialDir = normalize(tangent);
             }
+            if (cylRadius - radialLen < cylHalf - abs(t)) {
+                normal = radialDir;
+                xCyl = cyl.initialLin.xyz + axis * t + radialDir * cylRadius;
+            } else {
+                normal = axis * select(-1.0, 1.0, t >= 0.0);
+                xCyl = cyl.initialLin.xyz + radial + normal * cylHalf;
+            }
+            hit = true;
+        } else {
+            var scale = 1.0;
+            if (radialLen > cylRadius) {
+                scale = cylRadius / radialLen;
+            }
+            xCyl = cyl.initialLin.xyz + axis * clamp(t, -cylHalf, cylHalf) + radial * scale;
+            let gap = sphere.initialLin.xyz - xCyl;
+            let distSq = dot(gap, gap);
+            if (distSq <= sphRadius * sphRadius && distSq > 1.0e-6) {
+                normal = gap / sqrt(distSq);
+                hit = true;
+            }
+        }
+        if (hit) {
+            let xSph = sphere.initialLin.xyz - normal * sphRadius;
             result.hit = true;
-            result.nAB = nAB;
-            result.xA = centerA + nAB * radA;
-            result.xB = centerB - nAB * radB;
+            if (cylinderIsA) {
+                result.nAB = normal;
+                result.xA = xCyl;
+                result.xB = xSph;
+            } else {
+                result.nAB = -normal;
+                result.xA = xSph;
+                result.xB = xCyl;
+            }
         }
     }
 
@@ -1009,12 +1122,17 @@ fn sphereNarrowphase(@builtin(global_invocation_id) gid : vec3<u32>) {
         let diff = result.xA - result.xB;
         let c0 = vec3<f32>(dot(n, diff) + params.misc.y, dot(t1, diff), dot(t2, diff));
 
-        var lambdaN = 0.0;
-        var penaltyN = PENALTY_MIN;
+        let mu = sqrt(bA.shape.z * bB.shape.z);
+        var lambda = vec3<f32>(0.0);
+        var penalty = vec3<f32>(PENALTY_MIN);
         if (fresh == 0u) {
             let st = sphereState[stateSlot];
-            lambdaN = st.x * params.dtAlphaBeta.y * params.misc.x;
-            penaltyN = clamp(st.y * params.misc.x, PENALTY_MIN, PENALTY_MAX);
+            lambda.x = st.x * params.dtAlphaBeta.y * params.misc.x;
+            penalty.x = clamp(st.y * params.misc.x, PENALTY_MIN, PENALTY_MAX);
+            if (mu > 0.0) {
+                penalty.y = clamp(st.z * params.misc.x, PENALTY_MIN, PENALTY_MAX);
+                penalty.z = clamp(st.w * params.misc.x, PENALTY_MIN, PENALTY_MAX);
+            }
         }
 
         // Local offsets (addContact): needed by contactOffsetWorld for the
@@ -1022,14 +1140,18 @@ fn sphereNarrowphase(@builtin(global_invocation_id) gid : vec3<u32>) {
         let rAL = qrot(qconj(bA.initialAng), result.xA - bA.initialLin.xyz);
         let rBL = qrot(qconj(bB.initialAng), result.xB - bB.initialLin.xyz);
 
-        rec.n = vec4<f32>(n, 0.0); // sphere contacts are frictionless
-        rec.t1 = vec4<f32>(t1, 0.0);
-        rec.t2 = vec4<f32>(t2, 0.0);
+        rec.n = vec4<f32>(n, mu);
+        // Running surfaces (Manifold::surfaceShift): world surface velocity
+        // rides in the spare w of shape, velocity and halfSize.
+        let surface = vec3<f32>(bA.shape.w - bB.shape.w, bA.velocity.w - bB.velocity.w, bA.halfSize.w - bB.halfSize.w)
+            * params.dtAlphaBeta.x;
+        rec.t1 = vec4<f32>(t1, dot(t1, surface));
+        rec.t2 = vec4<f32>(t2, dot(t2, surface));
         rec.rA = vec4<f32>(rAL, 0.0);
         rec.rB = vec4<f32>(rBL, 0.0);
         rec.c0 = vec4<f32>(c0, 0.0);
-        rec.lambda = vec4<f32>(lambdaN, 0.0, 0.0, 0.0);
-        rec.penalty = vec4<f32>(penaltyN, PENALTY_MIN, PENALTY_MIN, 0.0);
+        rec.lambda = vec4<f32>(lambda, 0.0);
+        rec.penalty = vec4<f32>(penalty, 0.0);
     }
     contacts[slot] = rec;
 }
@@ -1044,9 +1166,147 @@ fn spherePersist(@builtin(global_invocation_id) gid : vec3<u32>) {
     let stateSlot = adjEntries[base + 2u];
     let slot = params.sphere.z + p;
     let c = contacts[slot];
-    sphereState[stateSlot] = vec4<f32>(c.lambda.x, c.penalty.x, 0.0, 0.0);
+    sphereState[stateSlot] = vec4<f32>(c.lambda.x, c.penalty.xyz);
 }
 )";
+
+// Pair -> state slot map: a flat open-addressed table (key 0 = empty; a
+// denseId pair key is always >= 1).
+struct PairSlotTable
+{
+    std::vector<uint64_t> keys;
+    std::vector<uint32_t> vals;
+    size_t count = 0;
+    std::vector<uint32_t> lastSeen;
+    std::vector<uint32_t> freeList;
+
+    static uint64_t pairKey(const Rigid *a, const Rigid *b)
+    {
+        uint32_t lo = a->denseId < b->denseId ? a->denseId : b->denseId;
+        uint32_t hi = a->denseId < b->denseId ? b->denseId : a->denseId;
+        return ((uint64_t)lo << 32) | hi;
+    }
+
+    static size_t hash(uint64_t key, size_t mask)
+    {
+        key *= 0x9E3779B97F4A7C15ull;
+        key ^= key >> 32;
+        return (size_t)key & mask;
+    }
+
+    void grow()
+    {
+        size_t newCap = keys.empty() ? 4096 : keys.size() * 2;
+        std::vector<uint64_t> oldKeys;
+        std::vector<uint32_t> oldVals;
+        oldKeys.swap(keys);
+        oldVals.swap(vals);
+        keys.assign(newCap, 0);
+        vals.assign(newCap, 0);
+        size_t mask = newCap - 1;
+        for (size_t i = 0; i < oldKeys.size(); ++i)
+        {
+            if (oldKeys[i] == 0)
+                continue;
+            size_t idx = hash(oldKeys[i], mask);
+            while (keys[idx] != 0)
+                idx = (idx + 1) & mask;
+            keys[idx] = oldKeys[i];
+            vals[idx] = oldVals[i];
+        }
+    }
+
+    // Read-only probe. Distinct keys map to distinct slots, so the lastSeen
+    // update is a disjoint per-slot write and this is safe to call from
+    // parallel workers as long as nothing inserts concurrently.
+    uint32_t probe(uint64_t key, bool &fresh, uint32_t frameIndex)
+    {
+        if (keys.empty())
+            return UINT32_MAX;
+        size_t mask = keys.size() - 1;
+        size_t idx = hash(key, mask);
+        while (keys[idx] != 0)
+        {
+            if (keys[idx] == key)
+            {
+                uint32_t slot = vals[idx];
+                fresh = lastSeen[slot] + 1 != frameIndex;
+                lastSeen[slot] = frameIndex;
+                return slot;
+            }
+            idx = (idx + 1) & mask;
+        }
+        return UINT32_MAX;
+    }
+
+    uint32_t acquire(uint64_t key, bool &fresh, uint32_t frameIndex)
+    {
+        if (keys.empty() || count * 10 >= keys.size() * 7)
+            grow();
+        size_t mask = keys.size() - 1;
+        size_t idx = hash(key, mask);
+        while (keys[idx] != 0)
+        {
+            if (keys[idx] == key)
+            {
+                uint32_t slot = vals[idx];
+                fresh = lastSeen[slot] + 1 != frameIndex;
+                lastSeen[slot] = frameIndex;
+                return slot;
+            }
+            idx = (idx + 1) & mask;
+        }
+        fresh = true;
+        uint32_t slot;
+        if (!freeList.empty())
+        {
+            slot = freeList.back();
+            freeList.pop_back();
+        }
+        else
+        {
+            slot = (uint32_t)lastSeen.size();
+            lastSeen.push_back(0);
+        }
+        lastSeen[slot] = frameIndex;
+        keys[idx] = key;
+        vals[idx] = slot;
+        count++;
+        return slot;
+    }
+
+    void retire(uint32_t frameIndex)
+    {
+        if ((frameIndex & 255u) != 0u || keys.empty())
+            return;
+        // Rebuild the table keeping only recently seen pairs (no tombstones).
+        std::vector<uint64_t> oldKeys;
+        std::vector<uint32_t> oldVals;
+        oldKeys.swap(keys);
+        oldVals.swap(vals);
+        keys.assign(oldKeys.size(), 0);
+        vals.assign(oldKeys.size(), 0);
+        count = 0;
+        size_t mask = keys.size() - 1;
+        for (size_t i = 0; i < oldKeys.size(); ++i)
+        {
+            if (oldKeys[i] == 0)
+                continue;
+            uint32_t slot = oldVals[i];
+            if (lastSeen[slot] + 64 < frameIndex)
+            {
+                freeList.push_back(slot);
+                continue;
+            }
+            size_t idx = hash(oldKeys[i], mask);
+            while (keys[idx] != 0)
+                idx = (idx + 1) & mask;
+            keys[idx] = oldKeys[i];
+            vals[idx] = oldVals[i];
+            count++;
+        }
+    }
+};
 
 struct WebGpuAvbdBackend : PhysicsBackend
 {
@@ -1058,6 +1318,9 @@ struct WebGpuAvbdBackend : PhysicsBackend
     wgpu::ComputePipeline constraintDualPipeline;
     wgpu::ComputePipeline sphereNarrowphasePipeline;
     wgpu::ComputePipeline spherePersistPipeline;
+    wgpu::BindGroupLayout pairLayout;
+    wgpu::ComputePipeline pairNarrowphasePipeline;
+    wgpu::ComputePipeline pairPersistPipeline;
     bool pipelinesFailed = false;
 
     wgpu::Buffer paramsBuffer;
@@ -1070,9 +1333,13 @@ struct WebGpuAvbdBackend : PhysicsBackend
     wgpu::Buffer adjEntriesBuffer;
     wgpu::Buffer solvedBodiesBuffer;
     wgpu::Buffer sphereStateBuffer;
-    wgpu::Buffer combinedReadback; // bodies + cpu contacts + joints, one map
+    wgpu::Buffer pairStateBuffer;
+    wgpu::Buffer pairFlagsBuffer;
+    wgpu::Buffer combinedReadback; // bodies + cpu contacts + joints + pair flags, one map
     uint64_t readbackContactsOffset = 0;
     uint64_t readbackJointsOffset = 0;
+    uint64_t readbackPairFlagsOffset = 0;
+    uint64_t cpuContactsReadbackCapacity = 0;
     uint64_t readbackTotalBytes = 0;
 
     uint64_t bodiesCapacity = 0;
@@ -1083,10 +1350,13 @@ struct WebGpuAvbdBackend : PhysicsBackend
     uint64_t adjEntriesCapacity = 0;
     uint64_t solvedBodiesCapacity = 0;
     uint64_t sphereStateCapacity = 0;
+    uint64_t pairStateCapacity = 0;
+    uint64_t pairFlagsCapacity = 0;
     uint32_t colorSlotsCapacity = 0;
 
     wgpu::BindGroup bindGroup0;
     wgpu::BindGroup bindGroup1;
+    wgpu::BindGroup pairBindGroup;
     bool bindGroupsDirty = true;
 
     // Per-frame staging (reused to avoid realloc churn)
@@ -1113,140 +1383,20 @@ struct WebGpuAvbdBackend : PhysicsBackend
     bool gpuBroken = false; // permanent CPU fallback after device errors
     unsigned int errorCountAtStepStart = 0;
 
-    // GPU-resident sphere contact state: the CPU assigns each persistent
-    // sphere pair a stable state slot (so the GPU never hashes), and the GPU
-    // narrowphase warmstarts normal lambda/penalty from it across frames.
-    // The pair->slot map is a flat open-addressed table (key 0 = empty; a
-    // denseId pair key is always >= 1).
+    // GPU-resident contact state: the CPU assigns each persistent pair a
+    // stable state slot (so the GPU never hashes), and the GPU narrowphase
+    // warmstarts from it across frames.
     std::vector<std::pair<Rigid *, Rigid *>> spherePairScratch;
-    std::vector<uint64_t> slotTableKeys;
-    std::vector<uint32_t> slotTableVals;
-    size_t slotTableCount = 0;
-    std::vector<uint32_t> sphereSlotLastSeen;
-    std::vector<uint32_t> sphereSlotFreeList;
+    PairSlotTable sphereSlots;
+    std::vector<std::pair<Rigid *, Rigid *>> manifoldPairScratch;
+    std::vector<std::pair<uint32_t, uint32_t>> manifoldPairBodies;
+    PairSlotTable manifoldSlots;
+    std::vector<uint32_t> manifoldPairFlags; // read back: bit0 touching, bit1 rolling, bit2/3 cylinder A/B on its side
     uint32_t frameIndex = 0;
     uint32_t spherePairBase = 0;
     uint32_t cpuContactBase = 0;
-
-    static size_t slotTableHash(uint64_t key, size_t mask)
-    {
-        key *= 0x9E3779B97F4A7C15ull;
-        key ^= key >> 32;
-        return (size_t)key & mask;
-    }
-
-    void slotTableGrow()
-    {
-        size_t newCap = slotTableKeys.empty() ? 4096 : slotTableKeys.size() * 2;
-        std::vector<uint64_t> oldKeys;
-        std::vector<uint32_t> oldVals;
-        oldKeys.swap(slotTableKeys);
-        oldVals.swap(slotTableVals);
-        slotTableKeys.assign(newCap, 0);
-        slotTableVals.assign(newCap, 0);
-        size_t mask = newCap - 1;
-        for (size_t i = 0; i < oldKeys.size(); ++i)
-        {
-            if (oldKeys[i] == 0)
-                continue;
-            size_t idx = slotTableHash(oldKeys[i], mask);
-            while (slotTableKeys[idx] != 0)
-                idx = (idx + 1) & mask;
-            slotTableKeys[idx] = oldKeys[i];
-            slotTableVals[idx] = oldVals[i];
-        }
-    }
-
-    // Read-only probe. Distinct keys map to distinct slots, so the lastSeen
-    // update is a disjoint per-slot write and this is safe to call from
-    // parallel workers as long as nothing inserts concurrently.
-    uint32_t probeSphereSlot(uint64_t key, bool &fresh)
-    {
-        if (slotTableKeys.empty())
-            return UINT32_MAX;
-        size_t mask = slotTableKeys.size() - 1;
-        size_t idx = slotTableHash(key, mask);
-        while (slotTableKeys[idx] != 0)
-        {
-            if (slotTableKeys[idx] == key)
-            {
-                uint32_t slot = slotTableVals[idx];
-                fresh = sphereSlotLastSeen[slot] + 1 != frameIndex;
-                sphereSlotLastSeen[slot] = frameIndex;
-                return slot;
-            }
-            idx = (idx + 1) & mask;
-        }
-        return UINT32_MAX;
-    }
-
-    uint32_t acquireSphereSlot(uint64_t key, bool &fresh)
-    {
-        if (slotTableKeys.empty() || slotTableCount * 10 >= slotTableKeys.size() * 7)
-            slotTableGrow();
-        size_t mask = slotTableKeys.size() - 1;
-        size_t idx = slotTableHash(key, mask);
-        while (slotTableKeys[idx] != 0)
-        {
-            if (slotTableKeys[idx] == key)
-            {
-                uint32_t slot = slotTableVals[idx];
-                fresh = sphereSlotLastSeen[slot] + 1 != frameIndex;
-                sphereSlotLastSeen[slot] = frameIndex;
-                return slot;
-            }
-            idx = (idx + 1) & mask;
-        }
-        fresh = true;
-        uint32_t slot;
-        if (!sphereSlotFreeList.empty())
-        {
-            slot = sphereSlotFreeList.back();
-            sphereSlotFreeList.pop_back();
-        }
-        else
-        {
-            slot = (uint32_t)sphereSlotLastSeen.size();
-            sphereSlotLastSeen.push_back(0);
-        }
-        sphereSlotLastSeen[slot] = frameIndex;
-        slotTableKeys[idx] = key;
-        slotTableVals[idx] = slot;
-        slotTableCount++;
-        return slot;
-    }
-
-    void retireSphereSlots()
-    {
-        if ((frameIndex & 255u) != 0u || slotTableKeys.empty())
-            return;
-        // Rebuild the table keeping only recently seen pairs (no tombstones).
-        std::vector<uint64_t> oldKeys;
-        std::vector<uint32_t> oldVals;
-        oldKeys.swap(slotTableKeys);
-        oldVals.swap(slotTableVals);
-        slotTableKeys.assign(oldKeys.size(), 0);
-        slotTableVals.assign(oldKeys.size(), 0);
-        slotTableCount = 0;
-        size_t mask = slotTableKeys.size() - 1;
-        for (size_t i = 0; i < oldKeys.size(); ++i)
-        {
-            if (oldKeys[i] == 0)
-                continue;
-            uint32_t slot = oldVals[i];
-            if (sphereSlotLastSeen[slot] + 64 < frameIndex)
-            {
-                sphereSlotFreeList.push_back(slot);
-                continue;
-            }
-            size_t idx = slotTableHash(oldKeys[i], mask);
-            while (slotTableKeys[idx] != 0)
-                idx = (idx + 1) & mask;
-            slotTableKeys[idx] = oldKeys[i];
-            slotTableVals[idx] = oldVals[i];
-            slotTableCount++;
-        }
-    }
+    uint32_t manifoldPairBase = 0;
+    uint32_t manifoldContactBase = 0;
 
     explicit WebGpuAvbdBackend(WebGpuDevice *device) : ctx(device) {}
 
@@ -1262,6 +1412,7 @@ struct WebGpuAvbdBackend : PhysicsBackend
     bool runGpuIterations(Solver &solver);
     bool readbackAndApply(Solver &solver);
     void applyGpuPairRollingFriction(Solver &solver);
+    void applyManifoldPairRollingResistance(Solver &solver);
 
     wgpu::Buffer makeBuffer(uint64_t bytes, wgpu::BufferUsage usage)
     {
@@ -1271,7 +1422,11 @@ struct WebGpuAvbdBackend : PhysicsBackend
         return ctx->device.CreateBuffer(&desc);
     }
 
-    bool growStorage(wgpu::Buffer &buf, uint64_t &capacityBytes, uint64_t neededBytes, bool copySrc)
+    // preserve: carry the old contents into the grown buffer. Needed for
+    // state that lives only on the GPU (sphere warmstart); buffers that are
+    // fully re-uploaded every frame skip the copy.
+    bool growStorage(wgpu::Buffer &buf, uint64_t &capacityBytes, uint64_t neededBytes, bool copySrc,
+                     bool preserve = false)
     {
         if (buf != nullptr && capacityBytes >= neededBytes)
             return true;
@@ -1279,9 +1434,18 @@ struct WebGpuAvbdBackend : PhysicsBackend
         while (newCap < neededBytes)
             newCap *= 2;
         wgpu::BufferUsage usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
-        if (copySrc)
+        if (copySrc || preserve)
             usage = usage | wgpu::BufferUsage::CopySrc;
+        wgpu::Buffer old = buf;
+        uint64_t oldCap = capacityBytes;
         buf = makeBuffer(newCap, usage);
+        if (preserve && old != nullptr && buf != nullptr && oldCap > 0)
+        {
+            wgpu::CommandEncoder encoder = ctx->device.CreateCommandEncoder();
+            encoder.CopyBufferToBuffer(old, 0, buf, 0, oldCap);
+            wgpu::CommandBuffer commands = encoder.Finish();
+            ctx->queue.Submit(1, &commands);
+        }
         capacityBytes = newCap;
         bindGroupsDirty = true;
         return buf != nullptr;
@@ -1396,6 +1560,53 @@ bool WebGpuAvbdBackend::ensurePipelines()
             return false;
         }
     }
+
+    // Box and cylinder pairs: their own module and layout, because the pair
+    // state and flag buffers would take the solver layout past the eight
+    // storage buffers a stage is guaranteed.
+    wgpu::ShaderSourceWGSL pairWgsl = {};
+    pairWgsl.code = AVBD_PAIR_WGSL;
+    wgpu::ShaderModuleDescriptor pairShaderDesc = {};
+    pairShaderDesc.nextInChain = &pairWgsl;
+    wgpu::ShaderModule pairShader = ctx->device.CreateShaderModule(&pairShaderDesc);
+
+    wgpu::BindGroupLayoutEntry pe[6] = {};
+    for (int i = 0; i < 6; ++i)
+    {
+        pe[i].binding = (uint32_t)i;
+        pe[i].visibility = wgpu::ShaderStage::Compute;
+        pe[i].buffer.type = wgpu::BufferBindingType::Storage;
+    }
+    pe[0].buffer.type = wgpu::BufferBindingType::Uniform;
+    pe[3].buffer.type = wgpu::BufferBindingType::ReadOnlyStorage;
+    wgpu::BindGroupLayoutDescriptor peDesc = {};
+    peDesc.entryCount = 6;
+    peDesc.entries = pe;
+    pairLayout = ctx->device.CreateBindGroupLayout(&peDesc);
+    if (pairShader == nullptr || pairLayout == nullptr)
+    {
+        pipelinesFailed = true;
+        return false;
+    }
+    wgpu::PipelineLayoutDescriptor pairLayoutDesc = {};
+    pairLayoutDesc.bindGroupLayoutCount = 1;
+    pairLayoutDesc.bindGroupLayouts = &pairLayout;
+    wgpu::PipelineLayout pairPipelineLayout = ctx->device.CreatePipelineLayout(&pairLayoutDesc);
+    const char *pairEntries[2] = {"pairNarrowphase", "pairPersist"};
+    wgpu::ComputePipeline *pairPipelines[2] = {&pairNarrowphasePipeline, &pairPersistPipeline};
+    for (int i = 0; i < 2; ++i)
+    {
+        wgpu::ComputePipelineDescriptor desc = {};
+        desc.layout = pairPipelineLayout;
+        desc.compute.module = pairShader;
+        desc.compute.entryPoint = pairEntries[i];
+        *pairPipelines[i] = ctx->device.CreateComputePipeline(&desc);
+        if (*pairPipelines[i] == nullptr)
+        {
+            pipelinesFailed = true;
+            return false;
+        }
+    }
     return true;
 }
 
@@ -1415,8 +1626,9 @@ bool WebGpuAvbdBackend::ensureBuffers(uint64_t bodyCount, uint64_t contactCount,
         uint32_t slots = colorSlotsCapacity > 0 ? colorSlotsCapacity : 32;
         while (slots < colorCount)
             slots *= 2;
-        if (slots > MAX_COLOR_SLOTS)
-            slots = MAX_COLOR_SLOTS;
+        // No upper bound: a body with hundreds of dynamic neighbours needs
+        // that many colors, and the CPU iterate fallback cannot stand in
+        // because sphere-sphere pairs have no CPU manifolds on this path.
         colorParamsBuffer = makeBuffer((uint64_t)slots * COLOR_SLOT_STRIDE, wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst);
         colorSlotsCapacity = slots;
         bindGroupsDirty = true;
@@ -1430,22 +1642,38 @@ bool WebGpuAvbdBackend::ensureBuffers(uint64_t bodyCount, uint64_t contactCount,
     ok = ok && growStorage(adjOffsetsBuffer, adjOffsetsCapacity, adjOffsetCount * sizeof(uint32_t), false);
     ok = ok && growStorage(adjEntriesBuffer, adjEntriesCapacity, (adjEntryCount > 0 ? adjEntryCount : 1) * sizeof(uint32_t), false);
     ok = ok && growStorage(solvedBodiesBuffer, solvedBodiesCapacity, (solvedCount > 0 ? solvedCount : 1) * sizeof(uint32_t), false);
-    uint64_t stateSlots = sphereSlotLastSeen.size() > 0 ? sphereSlotLastSeen.size() : 1;
-    ok = ok && growStorage(sphereStateBuffer, sphereStateCapacity, stateSlots * 4 * sizeof(float), false);
+    uint64_t stateSlots = sphereSlots.lastSeen.size() > 0 ? sphereSlots.lastSeen.size() : 1;
+    // Warmstart state for persistent sphere pairs exists only on the GPU, so
+    // growth must keep it or every contact restarts at minimum penalty.
+    ok = ok && growStorage(sphereStateBuffer, sphereStateCapacity, stateSlots * 4 * sizeof(float), false, true);
+    // The same holds for box and cylinder pairs.
+    uint64_t pairSlots = manifoldSlots.lastSeen.size() > 0 ? manifoldSlots.lastSeen.size() : 1;
+    ok = ok && growStorage(pairStateBuffer, pairStateCapacity, pairSlots * PAIR_STATE_STRIDE * 4 * sizeof(uint32_t), false, true);
+    uint64_t pairCount = manifoldPairScratch.size() > 0 ? manifoldPairScratch.size() : 1;
+    ok = ok && growStorage(pairFlagsBuffer, pairFlagsCapacity, pairCount * sizeof(uint32_t), true);
     if (!ok)
         return false;
 
-    // One readback buffer covers bodies + cpu contacts + joints so the step
-    // ends with a single MapAsync round-trip. Offsets are 256-aligned.
+    // One readback buffer covers bodies + cpu contacts + joints + pair flags
+    // so the step ends with a single MapAsync round-trip. Offsets are
+    // 256-aligned. Only CPU-built contacts are read back, so their section
+    // follows their count, not the whole contact buffer.
     auto align256 = [](uint64_t v) { return (v + 255ull) & ~255ull; };
+    uint64_t cpuContactBytes = (uint64_t)gpuContacts.size() * sizeof(GpuAvbdContact);
+    if (cpuContactsReadbackCapacity < 4096)
+        cpuContactsReadbackCapacity = 4096;
+    while (cpuContactsReadbackCapacity < cpuContactBytes)
+        cpuContactsReadbackCapacity *= 2;
     uint64_t bodiesSection = align256(bodiesCapacity);
-    uint64_t contactsSection = align256(contactsCapacity);
+    uint64_t contactsSection = align256(cpuContactsReadbackCapacity);
     uint64_t jointsSection = align256(jointsCapacity);
-    uint64_t totalReadback = bodiesSection + contactsSection + jointsSection;
+    uint64_t pairFlagsSection = align256(pairFlagsCapacity);
+    uint64_t totalReadback = bodiesSection + contactsSection + jointsSection + pairFlagsSection;
     if (combinedReadback == nullptr || combinedReadback.GetSize() < totalReadback)
         combinedReadback = makeBuffer(totalReadback, wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst);
     readbackContactsOffset = bodiesSection;
     readbackJointsOffset = bodiesSection + contactsSection;
+    readbackPairFlagsOffset = bodiesSection + contactsSection + jointsSection;
     readbackTotalBytes = totalReadback;
     ok = ok && combinedReadback != nullptr;
     if (!ok)
@@ -1498,7 +1726,32 @@ bool WebGpuAvbdBackend::ensureBuffers(uint64_t bodyCount, uint64_t contactCount,
         g1Desc.entries = e1;
         bindGroup1 = ctx->device.CreateBindGroup(&g1Desc);
 
-        if (bindGroup0 == nullptr || bindGroup1 == nullptr)
+        wgpu::BindGroupEntry pe[6] = {};
+        pe[0].binding = 0;
+        pe[0].buffer = paramsBuffer;
+        pe[0].size = sizeof(GpuAvbdParams);
+        pe[1].binding = 1;
+        pe[1].buffer = bodiesBuffer;
+        pe[1].size = bodiesCapacity;
+        pe[2].binding = 2;
+        pe[2].buffer = contactsBuffer;
+        pe[2].size = contactsCapacity;
+        pe[3].binding = 3;
+        pe[3].buffer = adjEntriesBuffer;
+        pe[3].size = adjEntriesCapacity;
+        pe[4].binding = 4;
+        pe[4].buffer = pairStateBuffer;
+        pe[4].size = pairStateCapacity;
+        pe[5].binding = 5;
+        pe[5].buffer = pairFlagsBuffer;
+        pe[5].size = pairFlagsCapacity;
+        wgpu::BindGroupDescriptor peDesc = {};
+        peDesc.layout = pairLayout;
+        peDesc.entryCount = 6;
+        peDesc.entries = pe;
+        pairBindGroup = ctx->device.CreateBindGroup(&peDesc);
+
+        if (bindGroup0 == nullptr || bindGroup1 == nullptr || pairBindGroup == nullptr)
             return false;
         bindGroupsDirty = false;
     }
@@ -1533,7 +1786,7 @@ void WebGpuAvbdBackend::buildFrame(Solver &solver)
         g.initialLin[0] = b->initialLin.x;
         g.initialLin[1] = b->initialLin.y;
         g.initialLin[2] = b->initialLin.z;
-        g.initialLin[3] = 0.0f;
+        g.initialLin[3] = b->friction;
         g.initialAng[0] = b->initialAng.x;
         g.initialAng[1] = b->initialAng.y;
         g.initialAng[2] = b->initialAng.z;
@@ -1552,16 +1805,17 @@ void WebGpuAvbdBackend::buildFrame(Solver &solver)
         g.moment[3] = (float)b->shape.type;
         g.shape[0] = b->shape.radius;
         g.shape[1] = b->shape.halfLength;
-        g.shape[2] = 0.0f;
-        g.shape[3] = 0.0f;
+        g.shape[2] = solver.sphereContactFriction ? b->friction : 0.0f;
+        float3 surface = rotate(b->initialAng, b->surfaceVelocity);
+        g.shape[3] = surface.x;
         g.velocity[0] = b->velocityLin.x;
         g.velocity[1] = b->velocityLin.y;
         g.velocity[2] = b->velocityLin.z;
-        g.velocity[3] = 0.0f;
+        g.velocity[3] = surface.y;
         g.halfSize[0] = b->size.x * 0.5f;
         g.halfSize[1] = b->size.y * 0.5f;
         g.halfSize[2] = b->size.z * 0.5f;
-        g.halfSize[3] = 0.0f;
+        g.halfSize[3] = surface.z;
     };
     WorkerPool::instance().parallelFor(N, 2048, [&](size_t begin, size_t end)
     {
@@ -1595,7 +1849,7 @@ void WebGpuAvbdBackend::buildFrame(Solver &solver)
                 GpuAvbdContact rec = {};
                 rec.header[0] = ia;
                 rec.header[1] = ib;
-                rec.header[2] = isCylinderCapContactKey(m->contacts[i].feature.key) ? 1u : 0u;
+                rec.header[2] = isCylinderRollingContact(m->bodyA, m->bodyB, m->contacts[i].feature.key) ? 1u : 0u;
                 rec.n[0] = m->basis[0].x;
                 rec.n[1] = m->basis[0].y;
                 rec.n[2] = m->basis[0].z;
@@ -1603,9 +1857,11 @@ void WebGpuAvbdBackend::buildFrame(Solver &solver)
                 rec.t1[0] = m->basis[1].x;
                 rec.t1[1] = m->basis[1].y;
                 rec.t1[2] = m->basis[1].z;
+                rec.t1[3] = m->surfaceShift.y;
                 rec.t2[0] = m->basis[2].x;
                 rec.t2[1] = m->basis[2].y;
                 rec.t2[2] = m->basis[2].z;
+                rec.t2[3] = m->surfaceShift.z;
                 rec.rA[0] = m->contacts[i].rA.x;
                 rec.rA[1] = m->contacts[i].rA.y;
                 rec.rA[2] = m->contacts[i].rA.z;
@@ -1686,7 +1942,8 @@ void WebGpuAvbdBackend::buildFrame(Solver &solver)
     cpuContactBase = (uint32_t)gpuContacts.size();
     Clock::time_point slotsBegin = Clock::now();
     g_avbdGpuStats.buildRecordsMs = elapsedMsAvbd(recordsBegin, slotsBegin);
-    retireSphereSlots();
+    sphereSlots.retire(frameIndex);
+    manifoldSlots.retire(frameIndex);
     g_avbdGpuStats.buildSlotsMs = elapsedMsAvbd(slotsBegin, Clock::now());
     uint32_t pairCount = (uint32_t)spherePairScratch.size();
     Clock::time_point adjBegin = Clock::now();
@@ -1720,12 +1977,20 @@ void WebGpuAvbdBackend::buildFrame(Solver &solver)
         countFor(bodyIndexByDenseId[pr.first->denseId]);
         countFor(bodyIndexByDenseId[pr.second->denseId]);
     }
+    for (const std::pair<Rigid *, Rigid *> &pr : manifoldPairScratch)
+    {
+        countFor(bodyIndexByDenseId[pr.first->denseId]);
+        countFor(bodyIndexByDenseId[pr.second->denseId]);
+    }
     for (uint32_t i = 0; i < N; ++i)
         adjOffsetsFlat[i + 1] += adjOffsetsFlat[i];
 
+    uint32_t manifoldPairCount = (uint32_t)manifoldPairScratch.size();
     uint32_t entryCount = adjOffsetsFlat[N];
     spherePairBase = entryCount;
-    adjEntriesFlat.resize((size_t)entryCount + (size_t)pairCount * 4);
+    manifoldPairBase = spherePairBase + pairCount * 4;
+    manifoldContactBase = cpuContactBase + pairCount;
+    adjEntriesFlat.resize((size_t)entryCount + ((size_t)pairCount + (size_t)manifoldPairCount) * 4);
     adjPartnersFlat.resize(entryCount);
     adjCursor.assign(adjOffsetsFlat.begin(), adjOffsetsFlat.end());
     auto put = [&](uint32_t bi, uint32_t kind, bool isA, uint32_t idx, uint32_t partner)
@@ -1772,11 +2037,8 @@ void WebGpuAvbdBackend::buildFrame(Solver &solver)
             uint32_t ib = bodyIndexByDenseId[b->denseId];
             pairBodies[k] = {ia, ib};
 
-            uint32_t lo = a->denseId < b->denseId ? a->denseId : b->denseId;
-            uint32_t hi = a->denseId < b->denseId ? b->denseId : a->denseId;
-            uint64_t key = ((uint64_t)lo << 32) | hi;
             bool fresh = false;
-            uint32_t stateSlot = probeSphereSlot(key, fresh);
+            uint32_t stateSlot = sphereSlots.probe(PairSlotTable::pairKey(a, b), fresh, frameIndex);
             size_t base = (size_t)spherePairBase + (size_t)k * 4;
             adjEntriesFlat[base + 0] = ia;
             adjEntriesFlat[base + 1] = ib;
@@ -1795,13 +2057,47 @@ void WebGpuAvbdBackend::buildFrame(Solver &solver)
         size_t base = (size_t)spherePairBase + (size_t)k * 4;
         if (adjEntriesFlat[base + 2] == UINT32_MAX)
         {
-            Rigid *a = spherePairScratch[k].first;
-            Rigid *b = spherePairScratch[k].second;
-            uint32_t lo = a->denseId < b->denseId ? a->denseId : b->denseId;
-            uint32_t hi = a->denseId < b->denseId ? b->denseId : a->denseId;
-            uint64_t key = ((uint64_t)lo << 32) | hi;
             bool fresh = true;
-            adjEntriesFlat[base + 2] = acquireSphereSlot(key, fresh);
+            adjEntriesFlat[base + 2] = sphereSlots.acquire(PairSlotTable::pairKey(spherePairScratch[k].first, spherePairScratch[k].second), fresh, frameIndex);
+            adjEntriesFlat[base + 3] = fresh ? 1u : 0u;
+        }
+    }
+
+    // Box and cylinder pairs, the same way: one adjacency entry per body
+    // standing for the pair's whole block of contact slots, and the pair
+    // records after the sphere pairs' records.
+    manifoldPairBodies.resize(manifoldPairCount);
+    WorkerPool::instance().parallelFor(manifoldPairCount, 1024, [&](size_t begin, size_t end)
+    {
+        for (size_t k = begin; k < end; ++k)
+        {
+            Rigid *a = manifoldPairScratch[k].first;
+            Rigid *b = manifoldPairScratch[k].second;
+            uint32_t ia = bodyIndexByDenseId[a->denseId];
+            uint32_t ib = bodyIndexByDenseId[b->denseId];
+            manifoldPairBodies[k] = {ia, ib};
+            bool fresh = false;
+            uint32_t stateSlot = manifoldSlots.probe(PairSlotTable::pairKey(a, b), fresh, frameIndex);
+            size_t base = (size_t)manifoldPairBase + (size_t)k * 4;
+            adjEntriesFlat[base + 0] = ia;
+            adjEntriesFlat[base + 1] = ib;
+            adjEntriesFlat[base + 2] = stateSlot;
+            adjEntriesFlat[base + 3] = fresh ? 1u : 0u;
+        }
+    });
+    for (uint32_t k = 0; k < manifoldPairCount; ++k)
+    {
+        uint32_t ia = manifoldPairBodies[k].first;
+        uint32_t ib = manifoldPairBodies[k].second;
+        uint32_t firstSlot = manifoldContactBase + k * PAIR_CONTACT_SLOTS;
+        put(ia, ADJ_KIND_PAIR, true, firstSlot, ib);
+        put(ib, ADJ_KIND_PAIR, false, firstSlot, ia);
+
+        size_t base = (size_t)manifoldPairBase + (size_t)k * 4;
+        if (adjEntriesFlat[base + 2] == UINT32_MAX)
+        {
+            bool fresh = true;
+            adjEntriesFlat[base + 2] = manifoldSlots.acquire(PairSlotTable::pairKey(manifoldPairScratch[k].first, manifoldPairScratch[k].second), fresh, frameIndex);
             adjEntriesFlat[base + 3] = fresh ? 1u : 0u;
         }
     }
@@ -1870,7 +2166,8 @@ bool WebGpuAvbdBackend::runGpuIterations(Solver &solver)
 {
     uint32_t bodyCount = (uint32_t)gpuBodies.size();
     uint32_t spherePairCount = (uint32_t)spherePairScratch.size();
-    uint32_t contactCount = (uint32_t)gpuContacts.size() + spherePairCount;
+    uint32_t manifoldPairCount = (uint32_t)manifoldPairScratch.size();
+    uint32_t contactCount = (uint32_t)gpuContacts.size() + spherePairCount + manifoldPairCount * PAIR_CONTACT_SLOTS;
     uint32_t jointCount = (uint32_t)gpuJoints.size();
     uint32_t springCount = (uint32_t)gpuSprings.size();
     uint32_t colorCount = (uint32_t)colorRanges.size();
@@ -1896,6 +2193,9 @@ bool WebGpuAvbdBackend::runGpuIterations(Solver &solver)
     params.spherePairCount = spherePairCount;
     params.spherePairBase = spherePairBase;
     params.cpuContactBase = cpuContactBase;
+    params.manifoldPairCount = manifoldPairCount;
+    params.manifoldPairBase = manifoldPairBase;
+    params.manifoldContactBase = manifoldContactBase;
     queue.WriteBuffer(paramsBuffer, 0, &params, sizeof(params));
 
     colorSlotStaging.assign((size_t)colorCount * COLOR_SLOT_STRIDE, 0);
@@ -1931,6 +2231,13 @@ bool WebGpuAvbdBackend::runGpuIterations(Solver &solver)
         pass.SetPipeline(sphereNarrowphasePipeline);
         pass.DispatchWorkgroups((spherePairCount + 63u) / 64u);
     }
+    if (manifoldPairCount > 0)
+    {
+        pass.SetPipeline(pairNarrowphasePipeline);
+        pass.SetBindGroup(0, pairBindGroup);
+        pass.DispatchWorkgroups((manifoldPairCount + 63u) / 64u);
+        pass.SetBindGroup(0, bindGroup0);
+    }
 
     for (int it = 0; it < solver.iterations; ++it)
     {
@@ -1954,6 +2261,12 @@ bool WebGpuAvbdBackend::runGpuIterations(Solver &solver)
         pass.SetPipeline(spherePersistPipeline);
         pass.DispatchWorkgroups((spherePairCount + 63u) / 64u);
     }
+    if (manifoldPairCount > 0)
+    {
+        pass.SetPipeline(pairPersistPipeline);
+        pass.SetBindGroup(0, pairBindGroup);
+        pass.DispatchWorkgroups((manifoldPairCount + 63u) / 64u);
+    }
     pass.End();
 
     encoder.CopyBufferToBuffer(bodiesBuffer, 0, combinedReadback, 0, gpuBodies.size() * sizeof(GpuAvbdBody));
@@ -1961,6 +2274,8 @@ bool WebGpuAvbdBackend::runGpuIterations(Solver &solver)
         encoder.CopyBufferToBuffer(contactsBuffer, 0, combinedReadback, readbackContactsOffset, gpuContacts.size() * sizeof(GpuAvbdContact));
     if (!gpuJoints.empty())
         encoder.CopyBufferToBuffer(jointsBuffer, 0, combinedReadback, readbackJointsOffset, gpuJoints.size() * sizeof(GpuAvbdJoint));
+    if (manifoldPairCount > 0)
+        encoder.CopyBufferToBuffer(pairFlagsBuffer, 0, combinedReadback, readbackPairFlagsOffset, (uint64_t)manifoldPairCount * sizeof(uint32_t));
 
     wgpu::CommandBuffer commands = encoder.Finish();
     queue.Submit(1, &commands);
@@ -2017,12 +2332,15 @@ bool WebGpuAvbdBackend::readbackAndApply(Solver &solver)
         if (rec.header[2] & 4u)
             j->broken = true;
     }
+
+    const uint32_t *outFlags = (const uint32_t *)(base + readbackPairFlagsOffset);
+    manifoldPairFlags.assign(outFlags, outFlags + manifoldPairScratch.size());
     combinedReadback.Unmap();
     return true;
 }
 
-// Port of solver.cpp's applySphereRollingFriction for sphere-vs-static pairs
-// whose manifolds now live on the GPU. Geometry is evaluated at q- (the same
+// Port of solver.cpp's applySphereRollingFriction for sphere-vs-box and
+// sphere-vs-cylinder pairs whose manifolds now live on the GPU. Geometry is evaluated at q- (the same
 // positions the narrowphase used); runs after finishStep so velocities exist,
 // mirroring the CPU ordering.
 void WebGpuAvbdBackend::applyGpuPairRollingFriction(Solver &solver)
@@ -2041,7 +2359,12 @@ void WebGpuAvbdBackend::applyGpuPairRollingFriction(Solver &solver)
             sphere = pair.second;
             other = pair.first;
         }
-        if (!sphere || sphere->mass <= 0.0f || other->mass > 0.0f)
+        if (!sphere || sphere->mass <= 0.0f)
+            continue;
+        // Against a moving box or cylinder only rolling resistance applies
+        // (applySphereRollingFriction leaves such a pair alone otherwise).
+        bool otherIsDynamic = other->mass > 0.0f;
+        if (otherIsDynamic && (!solver.sphereContactFriction || solver.sphereRollingResistance <= 0.0f))
             continue;
 
         float materialFriction = sqrtf(sphere->friction * other->friction);
@@ -2054,20 +2377,29 @@ void WebGpuAvbdBackend::applyGpuPairRollingFriction(Solver &solver)
         if (other->shape.type == RIGID_SHAPE_CYLINDER)
         {
             float3 axis = rotate(other->initialAng, float3{0.0f, 0.0f, 1.0f});
-            float3 segA = other->initialLin - axis * other->shape.halfLength;
-            float3 segB = other->initialLin + axis * other->shape.halfLength;
-            float3 ab = segB - segA;
-            float denom = lengthSq(ab);
-            float3 closest = segA;
-            if (denom >= 1.0e-6f)
-                closest = segA + ab * clamp(dot(sphere->initialLin - segA, ab) / denom, 0.0f, 1.0f);
-            float3 d = sphere->initialLin - closest;
-            float rSum = sphere->shape.radius + other->shape.radius;
-            if (lengthSq(d) <= rSum * rSum)
+            float3 offset = sphere->initialLin - other->initialLin;
+            float t = dot(offset, axis);
+            float3 radial = offset - axis * t;
+            float radialLen = length(radial);
+            if (radialLen <= other->shape.radius && fabsf(t) <= other->shape.halfLength)
             {
                 hit = true;
-                float len = sqrtf(lengthSq(d));
-                normal = len > 1.0e-3f ? d / len : float3{0.0f, 0.0f, 1.0f};
+                if (other->shape.radius - radialLen < other->shape.halfLength - fabsf(t))
+                    normal = radialLen > 1.0e-6f ? radial / radialLen : float3{0.0f, 0.0f, 1.0f};
+                else
+                    normal = axis * (t >= 0.0f ? 1.0f : -1.0f);
+            }
+            else
+            {
+                float scale = radialLen > other->shape.radius ? other->shape.radius / radialLen : 1.0f;
+                float3 closest = other->initialLin + axis * clamp(t, -other->shape.halfLength, other->shape.halfLength) + radial * scale;
+                float3 d = sphere->initialLin - closest;
+                float distSq = lengthSq(d);
+                if (distSq <= sphere->shape.radius * sphere->shape.radius && distSq > 1.0e-6f)
+                {
+                    hit = true;
+                    normal = d / sqrtf(distSq);
+                }
             }
         }
         else
@@ -2096,6 +2428,27 @@ void WebGpuAvbdBackend::applyGpuPairRollingFriction(Solver &solver)
         if (!hit)
             continue;
 
+        if (solver.sphereContactFriction)
+        {
+            // As applyRollingResistance(Solver &, Manifold *): each side
+            // resists its spin relative to the other, both taken before
+            // either changes. A box does not roll; a cylinder on its side
+            // resists only the roll about its axis.
+            float3 relative = sphere->velocityAng - other->velocityAng;
+            solver.applyRollingResistance(sphere, relative, otherIsDynamic);
+            solver.world.updateBodyFromRigid(sphere);
+            if (otherIsDynamic && other->shape.type == RIGID_SHAPE_CYLINDER)
+            {
+                relative = -relative;
+                float3 axis = rotate(other->positionAng, float3{0.0f, 0.0f, 1.0f});
+                if (fabsf(dot(axis, normal)) <= 0.5f)
+                    relative = axis * dot(relative, axis);
+                solver.applyRollingResistance(other, relative, true);
+                solver.world.updateBodyFromRigid(other);
+            }
+            continue;
+        }
+
         float blend = clamp(materialFriction * 0.08f, 0.0f, 0.18f);
         float3 rWorld = -normal * sphere->shape.radius;
         float3 contactVelocity = sphere->velocityLin + cross(sphere->velocityAng, rWorld);
@@ -2104,6 +2457,43 @@ void WebGpuAvbdBackend::applyGpuPairRollingFriction(Solver &solver)
         float3 desiredOmega = cross(normal, sphere->velocityLin) / sphere->shape.radius;
         sphere->velocityAng += (desiredOmega - sphere->velocityAng) * blend;
         solver.world.updateBodyFromRigid(sphere);
+    }
+}
+
+// Port of solver.cpp's applyRollingResistance(Solver &, Manifold *) for box
+// and cylinder pairs whose manifolds live on the GPU. The narrowphase
+// reports which pairs touch, which roll, and which cylinders lie on their
+// side.
+void WebGpuAvbdBackend::applyManifoldPairRollingResistance(Solver &solver)
+{
+    if (solver.sphereRollingResistance <= 0.0f || manifoldPairFlags.size() != manifoldPairScratch.size())
+        return;
+    for (size_t k = 0; k < manifoldPairScratch.size(); ++k)
+    {
+        uint32_t flags = manifoldPairFlags[k];
+        if ((flags & 3u) != 3u) // touching and rolling
+            continue;
+        Rigid *bodyA = manifoldPairScratch[k].first;
+        Rigid *bodyB = manifoldPairScratch[k].second;
+        if (bodyA->friction * bodyB->friction <= 0.0f)
+            continue;
+        float3 spinA = bodyA->velocityAng;
+        float3 spinB = bodyB->velocityAng;
+        for (int side = 0; side < 2; ++side)
+        {
+            Rigid *body = side == 0 ? bodyA : bodyB;
+            Rigid *other = side == 0 ? bodyB : bodyA;
+            if (body->shape.type != RIGID_SHAPE_CYLINDER || body->mass <= 0.0f)
+                continue;
+            float3 relative = side == 0 ? spinA - spinB : spinB - spinA;
+            if (flags & (side == 0 ? 4u : 8u))
+            {
+                float3 axis = rotate(body->positionAng, float3{0.0f, 0.0f, 1.0f});
+                relative = axis * dot(relative, axis); // on its side: only the roll about its axis
+            }
+            solver.applyRollingResistance(body, relative, other->mass > 0.0f);
+            solver.world.updateBodyFromRigid(body);
+        }
     }
 }
 
@@ -2121,11 +2511,18 @@ void WebGpuAvbdBackend::step(Solver &solver)
     frameIndex++;
     spherePairScratch.clear();
     solver.spherePairSink = &spherePairScratch;
+    manifoldPairScratch.clear();
+    // AVBD_CPU_MANIFOLDS=1 keeps box and cylinder contacts on the CPU, for
+    // telling a contact kernel fault from a solver one. That includes a
+    // sphere against a moving box or cylinder (see isGpuNarrowphasePair).
+    static const bool cpuManifolds = std::getenv("AVBD_CPU_MANIFOLDS") != nullptr;
+    solver.manifoldPairSink = cpuManifolds ? nullptr : &manifoldPairScratch;
 
     // finishStep's end-of-step sync leaves SimWorld current, and nothing in
     // prepare/solve reads it, so skip the redundant start-of-step sync.
     solver.prepareStep(true);
     solver.spherePairSink = nullptr;
+    solver.manifoldPairSink = nullptr;
     Clock::time_point buildBegin = Clock::now();
     buildFrame(solver);
     g_avbdGpuStats.buildFrameMs = elapsedMsAvbd(buildBegin, Clock::now());
@@ -2134,7 +2531,7 @@ void WebGpuAvbdBackend::step(Solver &solver)
     g_avbdGpuStats.submitMs = 0.0f;
     g_avbdGpuStats.waitMs = 0.0f;
     g_avbdGpuStats.applyMs = 0.0f;
-    if (!solvedBodiesFlat.empty() && (uint32_t)colorRanges.size() <= MAX_COLOR_SLOTS)
+    if (!solvedBodiesFlat.empty())
     {
         Clock::time_point begin = Clock::now();
         frameWaitMs = 0.0f;
@@ -2174,6 +2571,14 @@ void WebGpuAvbdBackend::step(Solver &solver)
     g_avbdGpuStats.bodies = (int)solvedBodiesFlat.size();
     g_avbdGpuStats.contacts = (int)(gpuContacts.size() + spherePairScratch.size());
     g_avbdGpuStats.spherePairs = (int)spherePairScratch.size();
+    g_avbdGpuStats.manifoldPairs = (int)manifoldPairScratch.size();
+    int touching = 0;
+    if (manifoldPairFlags.size() == manifoldPairScratch.size())
+    {
+        for (uint32_t flags : manifoldPairFlags)
+            touching += (int)(flags & 1u);
+    }
+    g_avbdGpuStats.manifoldPairsTouching = touching;
     g_avbdGpuStats.joints = (int)gpuJoints.size();
     g_avbdGpuStats.springs = (int)gpuSprings.size();
     g_avbdGpuStats.colors = (int)colorRanges.size();
@@ -2181,7 +2586,10 @@ void WebGpuAvbdBackend::step(Solver &solver)
     solver.finishStep();
 
     if (gpuOk)
+    {
         applyGpuPairRollingFriction(solver);
+        applyManifoldPairRollingResistance(solver);
+    }
 }
 
 } // namespace

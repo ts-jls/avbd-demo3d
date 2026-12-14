@@ -12,6 +12,7 @@ const nativeLoadButton = document.getElementById("native-load");
 const nativePauseButton = document.getElementById("native-pause");
 const nativeStepButton = document.getElementById("native-step");
 const nativeResetButton = document.getElementById("native-reset");
+const sceneControls = document.getElementById("scene-controls");
 const debugToggleButton = document.getElementById("debug-toggle");
 const debugPanel = document.getElementById("debug-panel");
 const debugMetrics = document.getElementById("debug-metrics");
@@ -35,6 +36,117 @@ const hud = {
   bridgeUrl: document.getElementById("bridge-url"),
 };
 
+// Sliders that belong to one scene. Each sends a bridge command as it moves
+// and goes back to the scene's starting value when the scene is loaded or
+// reset. `scale` converts the slider's unit to the command's.
+const frictionControl = {
+  id: "surface-friction",
+  label: "Friction",
+  command: "surfaceFriction",
+  min: 0,
+  max: 1.5,
+  step: 0.05,
+  value: 0.6,
+  text: (mu) => `\u03bc ${mu.toFixed(2)}`,
+};
+const beltControl = (value) => ({
+  id: "belt-speed",
+  label: "Belt",
+  command: "beltSpeed",
+  min: -4,
+  max: 4,
+  step: 0.1,
+  value,
+  text: (speed) => `${speed.toFixed(1)} m/s`,
+});
+const panControls = (frequency, millimetres) => [
+  {
+    id: "pan-frequency",
+    label: "Shake",
+    command: "vibrationFrequency",
+    min: 0,
+    max: 8,
+    step: 0.1,
+    value: frequency,
+    text: (hertz) => `${hertz.toFixed(1)} Hz`,
+  },
+  {
+    id: "pan-amplitude",
+    label: "Stroke",
+    command: "vibrationAmplitude",
+    min: 0,
+    max: 50,
+    step: 1,
+    value: millimetres,
+    scale: 0.001,
+    text: (mm) => `\u00b1${mm.toFixed(0)} mm`,
+  },
+];
+const SCENE_CONTROLS = {
+  "Friction Tilt Ramp": [
+    {
+      id: "ramp-angle",
+      label: "Ramp",
+      command: "rampAngle",
+      min: 0,
+      max: 60,
+      step: 0.5,
+      value: 0,
+      // tan(angle) is the friction coefficient below which a box must slide.
+      text: (degrees) =>
+        `${degrees.toFixed(1)}\u00b0  slides if \u03bc < ${Math.tan((degrees * Math.PI) / 180).toFixed(2)}`,
+    },
+  ],
+  "Conveyor Belt": [beltControl(1.5), frictionControl],
+  "Vibratory Pan": [...panControls(5, 20), frictionControl],
+  "Moving Surface Check": [beltControl(0), ...panControls(4, 0)],
+};
+let controlsScene = null;
+let activeControls = [];
+
+function resetSceneControls() {
+  for (const { control, input, readout } of activeControls) {
+    input.value = String(control.value);
+    readout.textContent = control.text(control.value);
+  }
+}
+
+function syncSceneControls(sceneName) {
+  if (sceneName === controlsScene) {
+    return;
+  }
+  controlsScene = sceneName;
+  const controls = SCENE_CONTROLS[sceneName] ?? [];
+  sceneControls.replaceChildren();
+  activeControls = controls.map((control) => {
+    const label = document.createElement("label");
+    label.htmlFor = control.id;
+    label.textContent = control.label;
+    const input = document.createElement("input");
+    input.type = "range";
+    input.id = control.id;
+    input.dataset.testid = control.id;
+    input.min = String(control.min);
+    input.max = String(control.max);
+    input.step = String(control.step);
+    const readout = document.createElement("strong");
+    readout.id = `${control.id}-readout`;
+    readout.dataset.testid = readout.id;
+    input.addEventListener("input", () => {
+      const value = Number(input.value);
+      readout.textContent = control.text(value);
+      sendCommand(control.command, value * (control.scale ?? 1));
+    });
+    const group = document.createElement("span");
+    group.className = "scene-control";
+    group.append(label, input, readout);
+    sceneControls.append(group);
+    return { control, input, readout };
+  });
+  sceneControls.hidden = controls.length === 0;
+  resetSceneControls();
+}
+
 const pageUrl = new URL(window.location.href);
 const bridgeUrl = pageUrl.searchParams.get("ws") ?? "ws://127.0.0.1:8765";
 const initialSample = pageUrl.searchParams.get("sample");
@@ -47,6 +159,10 @@ renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+// Shadow casters only move when a snapshot is applied, so the shadow pass is
+// requested there instead of running on every display frame.
+renderer.shadowMap.autoUpdate = false;
+renderer.shadowMap.needsUpdate = true;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.0;
@@ -89,6 +205,83 @@ sun.shadow.camera.bottom = -26;
 sun.shadow.camera.near = 1;
 sun.shadow.camera.far = 60;
 scene.add(sun);
+scene.add(sun.target);
+
+// The shadow frustum follows the dynamic bodies: a fixed box wastes most of
+// the map on small scenes and clips large ones. Refit only when the bodies
+// leave the current box or it has become far too large, since every refit
+// shifts the shadow texels.
+const sunDirection = new THREE.Vector3(9, -8, 16).normalize();
+const shadowFit = { center: new THREE.Vector3(0, 0, 2), radius: 26, valid: false };
+let shadowFitCountdown = 0;
+
+function fitShadowFrustum(bodies, force) {
+  let minX = Infinity, minY = Infinity, minZ = 0;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  let any = false;
+  for (let i = 0; i < bodies.length; i += 1) {
+    const body = bodies[i];
+    if (!body.position) {
+      continue;
+    }
+    // Static props count too so they keep their shadows; ground slabs and
+    // walls are skipped or they would stretch the box over the whole floor.
+    if (!body.dynamic) {
+      const size = body.size;
+      if (!size || size[0] > 20 || size[1] > 20 || size[2] > 20) {
+        continue;
+      }
+    }
+    const p = body.position;
+    if (!(Math.abs(p[0]) < 1e4 && Math.abs(p[1]) < 1e4 && Math.abs(p[2]) < 1e4)) {
+      continue; // ignore bodies that fell out of the world
+    }
+    any = true;
+    // Pad by the body's own bounding radius so large bodies are not clipped.
+    const s = body.size;
+    const r = s ? Math.sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]) * 0.5 : 0.5;
+    if (p[0] - r < minX) minX = p[0] - r;
+    if (p[0] + r > maxX) maxX = p[0] + r;
+    if (p[1] - r < minY) minY = p[1] - r;
+    if (p[1] + r > maxY) maxY = p[1] + r;
+    if (p[2] - r < minZ) minZ = p[2] - r;
+    if (p[2] + r > maxZ) maxZ = p[2] + r;
+  }
+  if (!any) {
+    return;
+  }
+  const cx = (minX + maxX) * 0.5;
+  const cy = (minY + maxY) * 0.5;
+  const cz = (minZ + maxZ) * 0.5;
+  const dx = maxX - minX, dy = maxY - minY, dz = maxZ - minZ;
+  const needed = Math.max(6, Math.sqrt(dx * dx + dy * dy + dz * dz) * 0.5 + 2);
+  if (!force && shadowFit.valid) {
+    const ox = cx - shadowFit.center.x, oy = cy - shadowFit.center.y, oz = cz - shadowFit.center.z;
+    const offset = Math.sqrt(ox * ox + oy * oy + oz * oz);
+    const fits = offset + needed <= shadowFit.radius;
+    const oversized = needed * 3 < shadowFit.radius;
+    if (fits && !oversized) {
+      return;
+    }
+  }
+  const radius = needed * 1.35; // slack so slow spreading does not refit every time
+  shadowFit.center.set(cx, cy, cz);
+  shadowFit.radius = radius;
+  shadowFit.valid = true;
+  const distance = radius * 2 + 10;
+  sun.target.position.copy(shadowFit.center);
+  sun.position.copy(shadowFit.center).addScaledVector(sunDirection, distance);
+  sun.target.updateMatrixWorld();
+  const shadowCamera = sun.shadow.camera;
+  shadowCamera.left = -radius;
+  shadowCamera.right = radius;
+  shadowCamera.top = radius;
+  shadowCamera.bottom = -radius;
+  shadowCamera.near = 1;
+  shadowCamera.far = distance + radius * 2;
+  shadowCamera.updateProjectionMatrix();
+  renderer.shadowMap.needsUpdate = true;
+}
 
 const grid = new THREE.GridHelper(48, 48, 0x6d7780, 0x3c4650);
 grid.rotation.x = Math.PI / 2;
@@ -115,6 +308,25 @@ const geometries = {
 };
 geometries[SHAPES.CYLINDER].rotateX(Math.PI / 2);
 geometries[SHAPES.CAPSULE].rotateX(Math.PI / 2);
+
+// Sphere tessellation by batch size. A big pour is thousands of spheres a few
+// pixels across, drawn twice (colour and shadow); 960 triangles each is what
+// makes the viewer, not the solver, the frame-rate limit.
+const sphereLods = [
+  { maxCount: 600, geometry: geometries[SHAPES.SPHERE] },
+  { maxCount: 4000, geometry: new THREE.SphereGeometry(0.5, 20, 12) },
+  { maxCount: 12000, geometry: new THREE.SphereGeometry(0.5, 14, 8) },
+  { maxCount: Infinity, geometry: new THREE.SphereGeometry(0.5, 10, 6) },
+];
+
+function sphereGeometryFor(count) {
+  for (const lod of sphereLods) {
+    if (count <= lod.maxCount) {
+      return lod.geometry;
+    }
+  }
+  return geometries[SHAPES.SPHERE];
+}
 
 // ---- Marble shading for dynamic spheres ----------------------------------
 // Each instance carries a seed derived from its body id; the fragment shader
@@ -234,7 +446,9 @@ function marbleSeedForBody(bodyId) {
 }
 
 const batches = new Map();
-const tempObject = new THREE.Object3D();
+const ZERO_POSITION = [0, 0, 0];
+const IDENTITY_ROTATION = [0, 0, 0, 1];
+const UNIT_SIZE = [1, 1, 1];
 const tempColor = new THREE.Color();
 const raycaster = new THREE.Raycaster();
 const pointerNdc = new THREE.Vector2();
@@ -256,6 +470,11 @@ let lastSnapshotBytes = 0;
 let lastFpsTime = performance.now();
 let framesThisSecond = 0;
 let latestNativeSnapshot = null;
+// A binary keyframe is never dropped in favour of a later pose frame: pose
+// frames only make sense against the keyframe that defines their layout.
+let latestNativeKeyframe = null;
+// Last decoded binary keyframe; pose frames update its bodies in place.
+let binaryLayout = null;
 let socket = null;
 let reconnectTimer = 0;
 let reconnectAttempts = 0;
@@ -271,7 +490,12 @@ let websocketBytesThisSecond = 0;
 let websocketMessageCount = 0;
 let lastShapeCounts = {};
 let lastFramedSignature = "";
+let shadowFitScene = null;
 let bodyById = new Map();
+// Grouping of bodies into instanced batches, reused while the body list
+// (same array, updated in place by pose frames) and render options hold.
+let groupCache = null;
+let skinEpoch = 0;
 let latestNativeMetricsText = "";
 let latestSnapshotMode = "json";
 let activeDrag = null;
@@ -306,11 +530,20 @@ function batchKey(shape, materialIndex) {
   return `${shape}:${materialIndex}`;
 }
 
+function disposeBatch(mesh) {
+  scene.remove(mesh);
+  if (mesh.userData.marbleSeeds) {
+    mesh.geometry.dispose(); // per-batch clone carrying the seed attribute
+  }
+  mesh.dispose();
+}
+
 function clearBatches() {
   for (const mesh of batches.values()) {
-    scene.remove(mesh);
+    disposeBatch(mesh);
   }
   batches.clear();
+  renderer.shadowMap.needsUpdate = true;
   removeClothOverlay();
   for (const name of [...meshSkins.keys()]) {
     removeMeshSkin(name);
@@ -324,6 +557,66 @@ const clothGrids = {
   Cloth: { width: 30, depth: 30, maxParticleDiameter: 0.3 },
 };
 let clothOverlay = null;
+
+// Smooth vertex normals plus bounding sphere for a deforming indexed mesh.
+// BufferGeometry.computeVertexNormals builds Vector3s per triangle; this is
+// the same area-weighted result over the raw arrays, and it runs for every
+// skin on every snapshot.
+function refreshDeformedGeometry(geometry) {
+  const positions = geometry.attributes.position.array;
+  const index = geometry.index.array;
+  let normalAttribute = geometry.attributes.normal;
+  if (!normalAttribute || normalAttribute.array.length !== positions.length) {
+    normalAttribute = new THREE.BufferAttribute(new Float32Array(positions.length), 3).setUsage(THREE.DynamicDrawUsage);
+    geometry.setAttribute("normal", normalAttribute);
+  }
+  const normals = normalAttribute.array;
+  normals.fill(0);
+  for (let t = 0; t < index.length; t += 3) {
+    const a = index[t] * 3, b = index[t + 1] * 3, c = index[t + 2] * 3;
+    const ax = positions[a], ay = positions[a + 1], az = positions[a + 2];
+    const e1x = positions[b] - ax, e1y = positions[b + 1] - ay, e1z = positions[b + 2] - az;
+    const e2x = positions[c] - ax, e2y = positions[c + 1] - ay, e2z = positions[c + 2] - az;
+    const nx = e1y * e2z - e1z * e2y;
+    const ny = e1z * e2x - e1x * e2z;
+    const nz = e1x * e2y - e1y * e2x;
+    normals[a] += nx; normals[a + 1] += ny; normals[a + 2] += nz;
+    normals[b] += nx; normals[b + 1] += ny; normals[b + 2] += nz;
+    normals[c] += nx; normals[c + 1] += ny; normals[c + 2] += nz;
+  }
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (let i = 0; i < normals.length; i += 3) {
+    const nx = normals[i], ny = normals[i + 1], nz = normals[i + 2];
+    const length = Math.sqrt(nx * nx + ny * ny + nz * nz);
+    if (length > 0) {
+      const inv = 1 / length;
+      normals[i] = nx * inv; normals[i + 1] = ny * inv; normals[i + 2] = nz * inv;
+    }
+    const px = positions[i], py = positions[i + 1], pz = positions[i + 2];
+    if (px < minX) minX = px;
+    if (px > maxX) maxX = px;
+    if (py < minY) minY = py;
+    if (py > maxY) maxY = py;
+    if (pz < minZ) minZ = pz;
+    if (pz > maxZ) maxZ = pz;
+  }
+  normalAttribute.needsUpdate = true;
+  // three.js caches the bounding sphere at first raycast; a moving mesh must
+  // refresh it or picking misses once it drifts from its spawn pose. The box
+  // diagonal is a conservative radius.
+  if (!geometry.boundingSphere) {
+    geometry.boundingSphere = new THREE.Sphere();
+  }
+  if (positions.length === 0) {
+    geometry.boundingSphere.center.set(0, 0, 0);
+    geometry.boundingSphere.radius = 0;
+    return;
+  }
+  geometry.boundingSphere.center.set((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5);
+  const dx = maxX - minX, dy = maxY - minY, dz = maxZ - minZ;
+  geometry.boundingSphere.radius = Math.sqrt(dx * dx + dy * dy + dz * dz) * 0.5;
+}
 
 function removeClothOverlay() {
   if (clothOverlay) {
@@ -342,14 +635,21 @@ function updateClothOverlay(snapshot, bodies) {
     removeClothOverlay();
     return null;
   }
-  const particles = bodies.filter(
-    (body) => body.dynamic && body.shape === SHAPES.SPHERE && (body.size?.[0] ?? 1) < grid.maxParticleDiameter,
-  );
+  // Pose frames update the same body array in place, so the filtered and
+  // sorted particle list stays valid until the array itself is replaced.
+  const reuse = clothOverlay && clothOverlay.sourceBodies === bodies;
+  const particles = reuse
+    ? clothOverlay.particles
+    : bodies.filter(
+        (body) => body.dynamic && body.shape === SHAPES.SPHERE && (body.size?.[0] ?? 1) < grid.maxParticleDiameter,
+      );
   if (particles.length !== grid.width * grid.depth) {
     removeClothOverlay();
     return null;
   }
-  particles.sort((a, b) => a.id - b.id);
+  if (!reuse) {
+    particles.sort((a, b) => a.id - b.id);
+  }
 
   if (!clothOverlay || clothOverlay.count !== particles.length) {
     removeClothOverlay();
@@ -389,10 +689,14 @@ function updateClothOverlay(snapshot, bodies) {
     positions.setXYZ(i, p[0], p[1], p[2]);
   }
   positions.needsUpdate = true;
-  clothOverlay.geometry.computeVertexNormals();
-  clothOverlay.geometry.computeBoundingSphere();
-  clothOverlay.bodyIds = particles.map((body) => body.id);
-  return new Set(clothOverlay.bodyIds);
+  refreshDeformedGeometry(clothOverlay.geometry);
+  if (!reuse) {
+    clothOverlay.sourceBodies = bodies;
+    clothOverlay.particles = particles;
+    clothOverlay.bodyIds = particles.map((body) => body.id);
+    clothOverlay.bodyIdSet = new Set(clothOverlay.bodyIds);
+  }
+  return clothOverlay.bodyIdSet;
 }
 
 // ---- Imported mesh skins -------------------------------------------------
@@ -513,6 +817,7 @@ function removeMeshSkin(name) {
   skin.geometry.dispose();
   skin.mesh.material.dispose();
   meshSkins.delete(name);
+  skinEpoch += 1;
 }
 
 function handleMeshImportReply(message) {
@@ -556,6 +861,7 @@ function handleMeshImportReply(message) {
   mesh.userData.meshSkinName = message.name;
   scene.add(mesh);
 
+  skinEpoch += 1;
   meshSkins.set(message.name, {
     mesh,
     geometry,
@@ -565,6 +871,10 @@ function handleMeshImportReply(message) {
     bindIdx,
     bindData,
     particleScratch: new Float32Array(message.particleIds.length * 7),
+    // The reply travels on the reliable queue and can arrive before the
+    // snapshot that first contains the new particles.
+    seen: false,
+    unseenSnapshots: 0,
   });
   hud.status.textContent = `Imported ${message.name}: ${message.particleIds.length} particles`;
 }
@@ -591,11 +901,18 @@ function updateMeshSkins() {
       pp[o + 6] = body.rotation[3];
     }
     if (missing) {
+      // Not in a snapshot yet: wait for it rather than deleting a skin that
+      // was only just created. Give up if the particles never show up.
+      if (!skin.seen && (skin.unseenSnapshots += 1) < 240) {
+        continue;
+      }
       removeMeshSkin(name);
       continue;
     }
+    skin.seen = true;
 
     const positions = skin.geometry.attributes.position;
+    const skinPositions = positions.array;
     for (let v = 0; v < skin.vertexCount; v += 1) {
       let x = 0, y = 0, z = 0;
       for (let k = 0; k < 4; k += 1) {
@@ -617,13 +934,12 @@ function updateMeshSkins() {
         y += w * (pp[o + 1] + oy + qw * ty + (qz * tx - qx * tz));
         z += w * (pp[o + 2] + oz + qw * tz + (qx * ty - qy * tx));
       }
-      positions.setXYZ(v, x, y, z);
+      skinPositions[v * 3] = x;
+      skinPositions[v * 3 + 1] = y;
+      skinPositions[v * 3 + 2] = z;
     }
     positions.needsUpdate = true;
-    skin.geometry.computeVertexNormals();
-    // three.js caches the bounding sphere at first raycast; a moving skin
-    // must refresh it or picking misses once it drifts from its spawn pose.
-    skin.geometry.computeBoundingSphere();
+    refreshDeformedGeometry(skin.geometry);
   }
 }
 
@@ -661,7 +977,7 @@ function buildBatch(shape, materialIndex, count) {
   // Dynamic spheres render as procedural marbles: their own geometry clone
   // carries a per-instance seed attribute the shader patterns from.
   if (shape === SHAPES.SPHERE && materialIndex !== 0 && marbleEnabled()) {
-    const geometry = geometries[SHAPES.SPHERE].clone();
+    const geometry = sphereGeometryFor(count).clone();
     const seeds = new THREE.InstancedBufferAttribute(new Float32Array(count), 1);
     seeds.setUsage(THREE.DynamicDrawUsage);
     geometry.setAttribute("marbleSeed", seeds);
@@ -674,7 +990,7 @@ function buildBatch(shape, materialIndex, count) {
     scene.add(mesh);
     return mesh;
   }
-  const geometry = geometries[shape] ?? geometries[SHAPES.BOX];
+  const geometry = shape === SHAPES.SPHERE ? sphereGeometryFor(count) : (geometries[shape] ?? geometries[SHAPES.BOX]);
   const material = materials[materialIndex] ?? materials[1];
   const mesh = new THREE.InstancedMesh(geometry, material, count);
   mesh.castShadow = true;
@@ -774,32 +1090,55 @@ function applySnapshot(snapshot, snapshotBytes = 0) {
   const bodies = Array.isArray(snapshot?.bodies) ? snapshot.bodies : [];
   const clothIds = updateClothOverlay(snapshot, bodies);
   const marbles = marbleEnabled();
-  bodyById = new Map();
-  const groups = new Map();
-  for (const body of bodies) {
-    if (!geometries[body.shape]) {
-      continue;
+  const cacheHit = groupCache
+    && groupCache.bodies === bodies
+    && groupCache.skinEpoch === skinEpoch
+    && groupCache.marbles === marbles
+    && groupCache.cloth === Boolean(clothIds);
+  if (!cacheHit) {
+    const nextBodyById = new Map();
+    const groups = new Map();
+    for (const body of bodies) {
+      if (!geometries[body.shape]) {
+        continue;
+      }
+      nextBodyById.set(body.id, body);
+      if (clothIds?.has(body.id)) {
+        continue;
+      }
+      if (meshSkins.size > 0 && isMeshSkinParticle(body.id)) {
+        continue;
+      }
+      // Marbles ignore the body material: one batch, per-instance seeds.
+      const materialIndex = marbles && body.shape === SHAPES.SPHERE && body.dynamic ? 1 : materialFor(body);
+      const key = batchKey(body.shape, materialIndex);
+      let group = groups.get(key);
+      if (!group) {
+        group = { shape: body.shape, materialIndex, bodies: [], bodyIds: [] };
+        groups.set(key, group);
+      }
+      group.bodies.push(body);
+      group.bodyIds.push(body.id);
     }
-    bodyById.set(body.id, body);
-    if (clothIds?.has(body.id)) {
-      continue;
-    }
-    if (meshSkins.size > 0 && isMeshSkinParticle(body.id)) {
-      continue;
-    }
-    // Marbles ignore the body material: one batch, per-instance seeds.
-    const materialIndex = marbles && body.shape === SHAPES.SPHERE && body.dynamic ? 1 : materialFor(body);
-    const key = batchKey(body.shape, materialIndex);
-    if (!groups.has(key)) {
-      groups.set(key, { shape: body.shape, materialIndex, bodies: [] });
-    }
-    groups.get(key).bodies.push(body);
+    groupCache = {
+      bodies,
+      skinEpoch,
+      marbles,
+      cloth: Boolean(clothIds),
+      groups,
+      bodyById: nextBodyById,
+      shapeCounts: summarizeShapes(bodies),
+    };
   }
+  const groups = groupCache.groups;
+  bodyById = groupCache.bodyById;
 
-  const neededKeys = new Set(groups.keys());
   for (const [key, mesh] of batches.entries()) {
-    if (!neededKeys.has(key) || mesh.count < groups.get(key)?.bodies.length) {
-      scene.remove(mesh);
+    const group = groups.get(key);
+    // instanceMatrix.count is the allocated capacity; mesh.count is only how
+    // many instances the last frame drew.
+    if (!group || mesh.instanceMatrix.count < group.bodies.length) {
+      disposeBatch(mesh);
       batches.delete(key);
     }
   }
@@ -807,20 +1146,58 @@ function applySnapshot(snapshot, snapshotBytes = 0) {
   for (const [key, group] of groups.entries()) {
     let mesh = batches.get(key);
     if (!mesh) {
-      mesh = buildBatch(group.shape, group.materialIndex, group.bodies.length);
+      // Headroom so a growing scene (pours, imports) does not rebuild the
+      // batch every time a body is added.
+      mesh = buildBatch(group.shape, group.materialIndex, Math.max(16, Math.ceil(group.bodies.length * 1.25)));
       batches.set(key, mesh);
     }
 
+    // Static per-instance data only needs writing when the batch or its
+    // membership changed.
+    const membershipChanged = mesh.userData.group !== group;
+    mesh.userData.group = group;
     mesh.count = group.bodies.length;
-    mesh.userData.bodyIds = group.bodies.map((body) => body.id);
+    mesh.userData.bodyIds = group.bodyIds;
+    // Compose position/rotation/scale straight into the instance buffer;
+    // going through Object3D costs several allocations and copies per body.
+    const te = mesh.instanceMatrix.array;
+    const capsule = group.shape === SHAPES.CAPSULE;
     for (let i = 0; i < group.bodies.length; i += 1) {
       const body = group.bodies[i];
-      const [sx, sy, sz] = shapeScale(body);
-      tempObject.position.fromArray(body.position ?? [0, 0, 0]);
-      tempObject.quaternion.fromArray(body.rotation ?? [0, 0, 0, 1]);
-      tempObject.scale.set(sx, sy, sz);
-      tempObject.updateMatrix();
-      mesh.setMatrixAt(i, tempObject.matrix);
+      const p = body.position ?? ZERO_POSITION;
+      const q = body.rotation ?? IDENTITY_ROTATION;
+      const size = body.size ?? UNIT_SIZE;
+      let sx = size[0], sy = size[1], sz = size[2];
+      if (capsule) {
+        sx = body.radius * 2;
+        sy = sx;
+        sz = Math.max(0.001, size[2] * 0.5);
+      }
+      const x = q[0], y = q[1], z = q[2], w = q[3];
+      const x2 = x + x, y2 = y + y, z2 = z + z;
+      const xx = x * x2, xy = x * y2, xz = x * z2;
+      const yy = y * y2, yz = y * z2, zz = z * z2;
+      const wx = w * x2, wy = w * y2, wz = w * z2;
+      const o = i * 16;
+      te[o] = (1 - (yy + zz)) * sx;
+      te[o + 1] = (xy + wz) * sx;
+      te[o + 2] = (xz - wy) * sx;
+      te[o + 3] = 0;
+      te[o + 4] = (xy - wz) * sy;
+      te[o + 5] = (1 - (xx + zz)) * sy;
+      te[o + 6] = (yz + wx) * sy;
+      te[o + 7] = 0;
+      te[o + 8] = (xz + wy) * sz;
+      te[o + 9] = (yz - wx) * sz;
+      te[o + 10] = (1 - (xx + yy)) * sz;
+      te[o + 11] = 0;
+      te[o + 12] = p[0];
+      te[o + 13] = p[1];
+      te[o + 14] = p[2];
+      te[o + 15] = 1;
+      if (!membershipChanged) {
+        continue;
+      }
       if (mesh.userData.marbleSeeds) {
         mesh.userData.marbleSeeds.setX(i, marbleSeedForBody(body.id));
       } else if (mesh.instanceColor) {
@@ -828,24 +1205,35 @@ function applySnapshot(snapshot, snapshotBytes = 0) {
         mesh.setColorAt(i, tempColor);
       }
     }
-    if (mesh.userData.marbleSeeds) {
+    if (membershipChanged && mesh.userData.marbleSeeds) {
       mesh.userData.marbleSeeds.needsUpdate = true;
     }
     mesh.instanceMatrix.needsUpdate = true;
     mesh.boundingSphere = null;
     mesh.boundingBox = null;
-    if (mesh.instanceColor) {
+    if (membershipChanged && mesh.instanceColor) {
       mesh.instanceColor.needsUpdate = true;
     }
   }
 
   updateMeshSkins();
 
+  if (snapshot?.scene !== shadowFitScene) {
+    shadowFitScene = snapshot?.scene;
+    shadowFitCountdown = 0;
+    fitShadowFrustum(bodies, true);
+  } else if ((shadowFitCountdown -= 1) <= 0) {
+    shadowFitCountdown = 6;
+    fitShadowFrustum(bodies, false);
+  }
+  renderer.shadowMap.needsUpdate = true;
+
   currentSnapshot = snapshot;
   lastSnapshotBytes = snapshotBytes;
-  lastShapeCounts = summarizeShapes(bodies);
+  lastShapeCounts = groupCache.shapeCounts;
   frameSnapshot(snapshot, bodies);
   hud.scene.textContent = snapshot.scene ?? "Unknown";
+  syncSceneControls(snapshot.scene ?? null);
   hud.frame.textContent = String(snapshot.frame ?? 0);
   hud.bodies.textContent = String(bodies.length);
   hud.batches.textContent = String(batches.size);
@@ -939,10 +1327,61 @@ function setSampleMode(statusText = "Sample scene") {
   nativeConnected = false;
   nativePaused = false;
   latestNativeSnapshot = null;
+  // The server sends a keyframe only to a new connection or on a layout
+  // change, so the layout must survive while the socket stays open (the
+  // test API can switch to a sample scene without disconnecting).
+  if (!socket || socket.readyState !== WebSocket.OPEN) {
+    latestNativeKeyframe = null;
+    binaryLayout = null;
+  }
   hud.mode.textContent = "Sample";
   hud.status.textContent = statusText;
   updateNativeControls();
   updateSampleScene();
+}
+
+// Loading notice. The server accepts a connection before its GPU pipelines
+// are built and sends nothing until they are, which takes several seconds on
+// a first start; a scene change is quick but not instant on a large scene.
+// The notice goes up when a wait begins and comes down with the first
+// snapshot that ends it. `scene` names the scene being waited for, or is null
+// when any snapshot will do.
+const loadingOverlay = document.getElementById("loading-overlay");
+const loadingTitle = document.getElementById("loading-title");
+const loadingDetail = document.getElementById("loading-detail");
+const LOADING_SHOW_DELAY_MS = 300; // a wait shorter than this shows nothing
+let loadingWait = null;
+
+function beginLoading(title, hint, scene = null) {
+  endLoading();
+  loadingWait = { title, hint, scene, began: performance.now(), showTimer: 0, tickTimer: 0 };
+  const wait = loadingWait;
+  wait.showTimer = setTimeout(() => {
+    const tick = () => {
+      const seconds = Math.floor((performance.now() - wait.began) / 1000);
+      loadingDetail.textContent = seconds >= 2 ? `${wait.hint} ${seconds} s so far.` : wait.hint;
+    };
+    loadingTitle.textContent = wait.title;
+    tick();
+    loadingOverlay.hidden = false;
+    wait.tickTimer = setInterval(tick, 1000);
+  }, LOADING_SHOW_DELAY_MS);
+}
+
+function endLoading() {
+  if (!loadingWait) {
+    return;
+  }
+  clearTimeout(loadingWait.showTimer);
+  clearInterval(loadingWait.tickTimer);
+  loadingWait = null;
+  loadingOverlay.hidden = true;
+}
+
+function loadingSnapshotArrived(snapshot) {
+  if (loadingWait && (!loadingWait.scene || snapshot.scene === loadingWait.scene)) {
+    endLoading();
+  }
 }
 
 function sendCommand(command, value) {
@@ -976,34 +1415,81 @@ function shapeNameFromId(shapeId) {
   }
 }
 
+// Binary snapshot protocol v2 (see viewer_bridge.cpp). 32-byte header:
+//   u32 magic, u32 version, u32 kind, u32 layoutId, u64 frame,
+//   u32 bodyCount, u32 sceneBytes
+// kind 0 = keyframe (scene name padded to 4 bytes, then 64 bytes per body),
+// kind 1 = pose (28 bytes per body: position xyz + rotation xyzw, in the body
+// order of the keyframe with the same layoutId).
+const BINARY_SNAPSHOT_MAGIC = 0x53425641;
+const BINARY_SNAPSHOT_HEADER_BYTES = 32;
+const BINARY_KIND_KEYFRAME = 0;
+const BINARY_KIND_POSE = 1;
+
 function isBinarySnapshot(payload) {
-  if (!(payload instanceof ArrayBuffer) || payload.byteLength < 24) {
+  if (!(payload instanceof ArrayBuffer) || payload.byteLength < BINARY_SNAPSHOT_HEADER_BYTES) {
     return false;
   }
-  return new DataView(payload).getUint32(0, true) === 0x53425641;
+  return new DataView(payload).getUint32(0, true) === BINARY_SNAPSHOT_MAGIC;
 }
 
+function binarySnapshotKind(payload) {
+  return new DataView(payload).getUint32(8, true);
+}
+
+// Returns the decoded snapshot, or null for a pose frame whose keyframe this
+// viewer does not hold (the server follows up with a keyframe).
 function decodeBinarySnapshot(payload) {
   const view = new DataView(payload);
-  let offset = 0;
-  const magic = view.getUint32(offset, true);
-  offset += 4;
-  if (magic !== 0x53425641) {
+  if (view.getUint32(0, true) !== BINARY_SNAPSHOT_MAGIC) {
     throw new Error("Invalid AVBD binary snapshot magic");
   }
-  const version = view.getUint32(offset, true);
-  offset += 4;
-  if (version !== 1) {
+  const version = view.getUint32(4, true);
+  if (version !== 2) {
     throw new Error(`Unsupported AVBD binary snapshot version ${version}`);
   }
-  const frame = Number(view.getBigUint64(offset, true));
-  offset += 8;
-  const sceneBytes = view.getUint32(offset, true);
-  offset += 4;
-  const bodyCount = view.getUint32(offset, true);
-  offset += 4;
+  const kind = view.getUint32(8, true);
+  const layoutId = view.getUint32(12, true);
+  const frame = Number(view.getBigUint64(16, true));
+  const bodyCount = view.getUint32(24, true);
+  const sceneBytes = view.getUint32(28, true);
+  let offset = BINARY_SNAPSHOT_HEADER_BYTES;
+
+  if (kind === BINARY_KIND_POSE) {
+    if (!binaryLayout || binaryLayout.layoutId !== layoutId || binaryLayout.bodies.length !== bodyCount) {
+      return null;
+    }
+    if (payload.byteLength < offset + bodyCount * 28) {
+      throw new Error("Truncated AVBD binary pose frame");
+    }
+    // Update the keyframe's bodies in place: no per-frame allocation, and
+    // the unchanged array identity lets applySnapshot reuse its grouping.
+    const poses = new Float32Array(payload, offset, bodyCount * 7);
+    const bodies = binaryLayout.bodies;
+    for (let i = 0, o = 0; i < bodyCount; i += 1, o += 7) {
+      const body = bodies[i];
+      const position = body.position;
+      const rotation = body.rotation;
+      position[0] = poses[o];
+      position[1] = poses[o + 1];
+      position[2] = poses[o + 2];
+      rotation[0] = poses[o + 3];
+      rotation[1] = poses[o + 4];
+      rotation[2] = poses[o + 5];
+      rotation[3] = poses[o + 6];
+    }
+    binaryLayout.frame = frame;
+    return binaryLayout;
+  }
+  if (kind !== BINARY_KIND_KEYFRAME) {
+    throw new Error(`Unknown AVBD binary snapshot kind ${kind}`);
+  }
+
   const sceneName = bridgeTextDecoder.decode(new Uint8Array(payload, offset, sceneBytes));
-  offset += sceneBytes;
+  offset += (sceneBytes + 3) & ~3;
+  if (payload.byteLength < offset + bodyCount * 64) {
+    throw new Error("Truncated AVBD binary keyframe");
+  }
 
   const bodies = [];
   for (let i = 0; i < bodyCount; i += 1) {
@@ -1052,7 +1538,8 @@ function decodeBinarySnapshot(payload) {
     });
   }
 
-  return { type: "snapshot", version, frame, scene: sceneName, bodies };
+  binaryLayout = { type: "snapshot", version: 1, frame, scene: sceneName, bodies, layoutId };
+  return binaryLayout;
 }
 
 function setPointerFromEvent(event) {
@@ -1314,7 +1801,10 @@ function beginBrowserDrag(event) {
 
 nativeLoadButton.addEventListener("click", () => {
   endBrowserDrag();
-  sendCommand("scene", nativeSceneSelect.value);
+  resetSceneControls();
+  if (sendCommand("scene", nativeSceneSelect.value)) {
+    beginLoading(`Loading ${nativeSceneSelect.value}`, "Building the scene.", nativeSceneSelect.value);
+  }
   applyNativeBackendSelection();
 });
 
@@ -1334,6 +1824,7 @@ nativeStepButton.addEventListener("click", () => {
 
 nativeResetButton.addEventListener("click", () => {
   endBrowserDrag();
+  resetSceneControls();
   sendCommand("reset", true);
 });
 debugToggleButton.addEventListener("click", () => {
@@ -1432,10 +1923,14 @@ function connectWebSocket() {
 
   socket.binaryType = "arraybuffer";
   socket.addEventListener("open", () => {
+    latestNativeSnapshot = null;
+    latestNativeKeyframe = null;
+    binaryLayout = null;
     reconnectAttempts = 0;
     nativeConnected = true;
     hud.mode.textContent = "Native";
     hud.status.textContent = "Connected";
+    beginLoading("Starting GPU physics", "Compiling shaders. A first start takes about 15 seconds.");
     if (snapshotMode === "binary") {
       sendCommand("snapshotMode", "binary");
       latestSnapshotMode = "binary";
@@ -1447,6 +1942,7 @@ function connectWebSocket() {
   });
   socket.addEventListener("close", () => {
     socket = null;
+    endLoading();
     setSampleMode(nativeConnected ? "Bridge disconnected" : "Bridge unavailable");
     scheduleReconnect();
   });
@@ -1459,10 +1955,19 @@ function connectWebSocket() {
       if (event.data instanceof ArrayBuffer && isBinarySnapshot(event.data)) {
         websocketBytesThisSecond += event.data.byteLength;
         websocketMessageCount += 1;
-        if (latestNativeSnapshot) {
-          droppedFrames += 1;
+        if (binarySnapshotKind(event.data) === BINARY_KIND_KEYFRAME) {
+          // A pending pose frame predates this keyframe; it is superseded.
+          if (latestNativeSnapshot || latestNativeKeyframe) {
+            droppedFrames += 1;
+          }
+          latestNativeKeyframe = event.data;
+          latestNativeSnapshot = null;
+        } else {
+          if (latestNativeSnapshot) {
+            droppedFrames += 1;
+          }
+          latestNativeSnapshot = event.data;
         }
-        latestNativeSnapshot = event.data;
         latestSnapshotMode = "binary";
         return;
       }
@@ -1497,27 +2002,73 @@ function connectWebSocket() {
 connectWebSocket();
 
 function consumeNativeSnapshot() {
-  if (!latestNativeSnapshot) {
+  if (!latestNativeSnapshot && !latestNativeKeyframe) {
     return;
   }
 
+  const keyframe = latestNativeKeyframe;
   const payload = latestNativeSnapshot;
+  latestNativeKeyframe = null;
   latestNativeSnapshot = null;
   try {
     const parseBegin = performance.now();
-    const snapshot = payload instanceof ArrayBuffer && isBinarySnapshot(payload)
-      ? decodeBinarySnapshot(payload)
-      : JSON.parse(String(payload));
+    let snapshot = null;
+    let snapshotBytes = 0;
+    if (keyframe) {
+      snapshot = decodeBinarySnapshot(keyframe);
+      snapshotBytes = keyframe.byteLength;
+    }
+    if (payload instanceof ArrayBuffer && isBinarySnapshot(payload)) {
+      const posed = decodeBinarySnapshot(payload);
+      if (posed) {
+        snapshot = posed;
+        snapshotBytes = payload.byteLength;
+      }
+    } else if (payload) {
+      snapshot = JSON.parse(String(payload));
+      snapshotBytes = String(payload).length;
+    }
     parseMs = performance.now() - parseBegin;
     hud.parseMs.textContent = `${parseMs.toFixed(2)} ms`;
     if (snapshot?.type === "snapshot") {
-      applySnapshot(snapshot, payload instanceof ArrayBuffer ? payload.byteLength : String(payload).length);
+      loadingSnapshotArrived(snapshot);
+      applySnapshot(snapshot, snapshotBytes);
     }
   } catch (error) {
     console.warn("Snapshot decode failed", error);
     lastError = error.message;
     hud.status.textContent = "Decode error";
   }
+}
+
+// Health summary of an imported-mesh skin for automated checks: a skin whose
+// vertices or normals went non-finite (or all-zero) renders as nothing or as
+// a black blob, which a screenshot brightness test does not reliably catch.
+function summarizeMeshSkin(name, skin) {
+  const positions = skin.geometry.attributes.position.array;
+  const normals = skin.geometry.attributes.normal?.array;
+  let finite = true;
+  for (let i = 0; i < positions.length && finite; i += 1) {
+    finite = Number.isFinite(positions[i]);
+  }
+  let unitNormals = 0;
+  if (normals) {
+    for (let i = 0; i < normals.length; i += 3) {
+      const length = Math.hypot(normals[i], normals[i + 1], normals[i + 2]);
+      if (Math.abs(length - 1) < 1e-3) {
+        unitNormals += 1;
+      }
+    }
+  }
+  return {
+    name,
+    vertexCount: skin.vertexCount,
+    particleCount: skin.particleIds.length,
+    finite,
+    unitNormalRatio: skin.vertexCount > 0 ? unitNormals / skin.vertexCount : 0,
+    center: skin.geometry.boundingSphere?.center.toArray() ?? null,
+    radius: skin.geometry.boundingSphere?.radius ?? 0,
+  };
 }
 
 function viewerState() {
@@ -1543,8 +2094,9 @@ function viewerState() {
     nativePaused,
     draggingBodyId: activeDrag?.bodyId ?? null,
     reconnectAttempts,
-    pendingNativeSnapshot: Boolean(latestNativeSnapshot),
+    pendingNativeSnapshot: Boolean(latestNativeSnapshot || latestNativeKeyframe),
     lastError,
+    meshSkins: [...meshSkins].map(([name, skin]) => summarizeMeshSkin(name, skin)),
     camera: {
       position: camera.position.toArray(),
       target: controls.target.toArray(),

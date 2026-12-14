@@ -23,6 +23,11 @@ const timeoutMs = Number(args.get("timeout") ?? 12000);
 const sample = args.get("sample") ?? "mixed";
 const bridgeUrl = args.get("ws") ?? "ws://127.0.0.1:8765";
 const expectNative = args.get("expect-native") === "true";
+// --import-obj <path>: import that OBJ through the viewer's own UI controls
+// and check the resulting skin (needs --expect-native true).
+const importObjPath = args.get("import-obj");
+const importMode = args.get("import-mode") ?? "soft";
+const settleMs = Number(args.get("settle-ms") ?? 2500);
 const expectedShapes = (args.get("expect-shapes") ?? "")
   .split(",")
   .map((shape) => shape.trim())
@@ -377,6 +382,32 @@ async function main() {
       assert((state.shapeCounts?.[shape] ?? 0) > 0, `expected rendered shape '${shape}', got ${JSON.stringify(state.shapeCounts)}`);
     }
 
+    let importedSkin = null;
+    if (importObjPath) {
+      assert(expectNative, "--import-obj needs --expect-native true");
+      const objText = await readFile(importObjPath, "utf8");
+      await evaluate(cdp, `(() => {
+        const transfer = new DataTransfer();
+        transfer.items.add(new File([${JSON.stringify(objText)}], "smoke.obj", { type: "text/plain" }));
+        document.getElementById("mesh-file").files = transfer.files;
+        document.getElementById("mesh-mode").value = ${JSON.stringify(importMode)};
+        document.getElementById("mesh-import").click();
+      })()`);
+      const imported = await waitForState(cdp, (candidate) => candidate.meshSkins?.length === 1, "imported mesh skin", startedAt);
+      const atSpawn = imported.meshSkins[0];
+      // Let it fall and deform across many pose frames, then re-check.
+      await wait(settleMs);
+      const settled = await evaluate(cdp, "window.__avbdViewer.getState()");
+      assert(settled.meshSkins?.length === 1, `skin disappeared after import: ${settled.status}`);
+      importedSkin = settled.meshSkins[0];
+      assert(importedSkin.finite, "skin vertices became non-finite");
+      assert(importedSkin.unitNormalRatio > 0.98, `skin normals are not unit length (${importedSkin.unitNormalRatio})`);
+      assert(importedSkin.radius > 0.2 && importedSkin.radius < 20, `skin bounding radius is implausible (${importedSkin.radius})`);
+      assert(importedSkin.center[2] < atSpawn.center[2] - 0.5, `skin did not fall with its particles (z ${atSpawn.center[2]} -> ${importedSkin.center[2]})`);
+      assert(importedSkin.center[2] > -0.5, `skin fell through the ground (z ${importedSkin.center[2]})`);
+      assert(!settled.lastError, `viewer error after import: ${settled.lastError}`);
+    }
+
     const canvasReady = await evaluate(cdp, "(() => { const c = document.getElementById('renderer-canvas'); return Boolean(c && c.width > 0 && c.height > 0); })()");
     assert(canvasReady, "renderer canvas is not sized");
 
@@ -393,6 +424,7 @@ async function main() {
       browser: browserPath,
       screenshot: screenshotPath,
       screenshotStats,
+      importedSkin,
       state,
     }, null, 2));
   } finally {

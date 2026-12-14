@@ -8,6 +8,11 @@
   <body>
     <div id="app">
       <canvas id="renderer-canvas" data-testid="renderer-canvas"></canvas>
+      <div id="loading-overlay" data-testid="loading-overlay" role="status" aria-live="polite" hidden>
+        <div class="loading-title" id="loading-title">Loading</div>
+        <div class="loading-bar"><div class="loading-bar-fill"></div></div>
+        <div class="loading-detail" id="loading-detail"></div>
+      </div>
       <aside id="hud" aria-label="viewer diagnostics">
         <div class="title">AVBD Viewer</div>
         <div class="row"><span>Mode</span><strong id="viewer-mode" data-testid="viewer-mode">Sample</strong></div>
@@ -52,6 +57,14 @@
           <option>Capsule Stack</option>
           <option>Cylinder Stack</option>
           <option>Bridge</option>
+          <option>Friction Tilt Ramp</option>
+          <option>Conveyor Belt</option>
+          <option>Vibratory Pan</option>
+          <option>Moving Surface Check</option>
+          <option>Pile Settle Check</option>
+          <option>Mixed Pile 5000</option>
+          <option>Mixed Pile 20000</option>
+          <option>Sphere Friction Ramp</option>
         </select>
         <label for="native-backend">Backend</label>
         <select id="native-backend" data-testid="native-backend">
@@ -71,6 +84,8 @@
         <button id="mesh-import" data-testid="mesh-import">Import</button>
         <label for="marble-toggle">Marbles</label>
         <input type="checkbox" id="marble-toggle" data-testid="marble-toggle" checked />
+
+        <span id="scene-controls" data-testid="scene-controls" hidden></span>
 
         <button id="native-pause" data-testid="native-pause">Pause</button>
         <button id="native-step" data-testid="native-step">Step</button>

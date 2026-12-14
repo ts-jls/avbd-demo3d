@@ -23,7 +23,7 @@ inline float3x3 geometricStiffnessBallSocket(int k, float3 v)
 }
 
 Joint::Joint(Solver* solver, Rigid* bodyA, Rigid* bodyB, float3 rA, float3 rB, float stiffnessLin, float stiffnessAng, float fracture)
-    : Force(solver, bodyA, bodyB), rA(rA), rB(rB), stiffnessLin(stiffnessLin), stiffnessAng(stiffnessAng), fracture(fracture), broken(false)
+    : Force(solver, bodyA, bodyB), rA(rA), rB(rB), stiffnessLin(stiffnessLin), stiffnessAng(stiffnessAng), fracture(fracture), broken(false), anchorStep(float3{ 0, 0, 0 })
 {
     type = SIM_CONSTRAINT_JOINT;
     solver->world.setForceType(denseId, SIM_CONSTRAINT_JOINT);
@@ -36,7 +36,8 @@ bool Joint::initialize()
 {
     // Store constraint function at beginnning of timestep C(x-)
     // Note: if bodyA is null, it is assumed that the joint connects a body to the world space position rA
-    C0Lin = (bodyA ? transform(bodyA->positionLin, bodyA->positionAng, rA) : rA) - transform(bodyB->positionLin, bodyB->positionAng, rB);
+    // A moved world anchor is measured from where it was, so its motion is not counted as error to keep
+    C0Lin = (bodyA ? transform(bodyA->positionLin, bodyA->positionAng, rA) : rA - anchorStep) - transform(bodyB->positionLin, bodyB->positionAng, rB);
     C0Ang = ((bodyA ? bodyA->positionAng : quat{ 0, 0, 0, 1 }) - bodyB->positionAng) * torqueArm;
 
     // Warmstart the dual variables and penalty parameters (Eq. 19)

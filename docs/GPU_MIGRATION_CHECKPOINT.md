@@ -92,8 +92,12 @@ This runs:
   fallbacks.
 - `npm run benchmark:gpu-avbd-softbody` — Soft Body 8x8x8, 240 frames:
   physics avg < 45 ms, stable rest state, no ground penetration.
-- `npm run benchmark:gpu-avbd-compare` — Pyramid/Rope/Soft Body stepped in
+- `npm run benchmark:gpu-avbd-compare` — Rope/Soft Body stepped in
   lockstep against `cpu`: max position error < 0.05, RMS < 0.02.
+- `npm run check:pyramid-rest` — Pyramid run for 20 s on `cpu` and on the GPU:
+  both at rest, and the settled outlines within 50 mm of each other. Box
+  contacts are found on the GPU, which solves bodies in a different order, so
+  box-by-box positions of a settling pyramid no longer match the CPU's.
 
 ## Next Recommended Engineering Step
 

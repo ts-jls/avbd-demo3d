@@ -81,6 +81,8 @@ async function eventDataToText(data) {
   return Buffer.from(buffer).toString("utf8");
 }
 
+let sawKeyframe = false;
+
 function decodeBinarySnapshot(buffer) {
   const view = new DataView(buffer);
   let offset = 0;
@@ -89,15 +91,29 @@ function decodeBinarySnapshot(buffer) {
   assert(magic === 0x53425641, "binary snapshot magic is invalid");
   const version = view.getUint32(offset, true);
   offset += 4;
-  assert(version === 1, "binary snapshot version is invalid");
+  assert(version === 2, "binary snapshot version is invalid");
+  const kind = view.getUint32(offset, true);
+  offset += 4;
+  const layoutId = view.getUint32(offset, true);
+  offset += 4;
+  assert(layoutId !== 0, "binary snapshot layout id is zero");
   const frame = Number(view.getBigUint64(offset, true));
   offset += 8;
-  const sceneBytes = view.getUint32(offset, true);
-  offset += 4;
   const bodyCount = view.getUint32(offset, true);
   offset += 4;
+  const sceneBytes = view.getUint32(offset, true);
+  offset += 4;
+  if (kind === 1) {
+    // Pose-only frame: positions/rotations against the last keyframe.
+    assert(sawKeyframe, "binary pose frame arrived before any keyframe");
+    assert(buffer.byteLength === offset + bodyCount * 28, "binary pose frame size is wrong");
+    return null;
+  }
+  assert(kind === 0, "binary snapshot kind is invalid");
+  sawKeyframe = true;
   const scene = Buffer.from(buffer.slice(offset, offset + sceneBytes)).toString("utf8");
-  offset += sceneBytes;
+  offset += (sceneBytes + 3) & ~3;
+  assert(buffer.byteLength === offset + bodyCount * 64, "binary keyframe size is wrong");
 
   const bodies = [];
   for (let i = 0; i < bodyCount; i += 1) {
@@ -121,7 +137,7 @@ function decodeBinarySnapshot(buffer) {
     offset += 4;
     bodies.push({ id, shape: shapeNameFromId(shapeId), position, rotation, size, radius, halfLength, dynamic, material });
   }
-  return { type: "snapshot", version, scene, frame, bodies };
+  return { type: "snapshot", version: 1, scene, frame, bodies };
 }
 
 function isBinarySnapshotBuffer(buffer) {
@@ -216,6 +232,9 @@ socket.addEventListener("message", async (event) => {
         snapshot = JSON.parse(text);
       } else {
         snapshot = decodeBinarySnapshot(buffer);
+        if (!snapshot) {
+          return;
+        }
       }
     } else {
       const text = await eventDataToText(event.data);
